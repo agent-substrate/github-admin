@@ -1,0 +1,40 @@
+# Declarative GitHub ruleset config for agent-substrate/substrate.
+owner: agent-substrate
+repo: substrate
+
+# Admin break-glass bypass (GitHub RepositoryRole ID 5 = Admin).
+admin_bypass: true
+
+# Per-branch merge queue rulesets for active release-X.Y branches.
+# GitHub does not allow wildcard release-* patterns on merge_queue rulesets.
+release_merge_queues:
+  enabled: true
+  ruleset_prefix: merge-queue-
+  branch_pattern: '^release-[0-9]+\.[0-9]+$'
+  exclude_branches:
+    - 'release-0.*'
+    - 'release-1.0'
+  prune_deleted: false
+  parameters:
+    check_response_timeout_minutes: 60
+    grouping_strategy: ALLGREEN
+    max_entries_to_build: 5
+    max_entries_to_merge: 5
+    merge_method: SQUASH
+    min_entries_to_merge: 1
+    min_entries_to_merge_wait_minutes: 5
+
+# Dedicated require-owners ruleset matching require-run-tests / require-verify.
+# Set integration_id to substrate-owners-bot's GitHub App ID when enabling.
+require_owners:
+  enabled: false
+  ruleset_name: require-owners
+  context: owners
+  integration_id: 0
+  include:
+    - '~DEFAULT_BRANCH'
+    # fnmatch cannot express branch_pattern.
+    - 'refs/heads/release-*'
+  exclude:
+    - 'refs/heads/release-0.*'
+    - 'refs/heads/release-1.0'
