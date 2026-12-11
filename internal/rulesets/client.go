@@ -255,7 +255,7 @@ func (c *Client) doJSONOnce(ctx context.Context, method, rawURL string, encoded 
 	if err != nil {
 		return nil, 0, isRetryableTransportError(ctx, err), err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResponseBytes+1))
 	if err != nil {
 		return resp.Header, 0, false, fmt.Errorf("failed to read response: %w", err)
