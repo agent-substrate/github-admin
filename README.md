@@ -1,6 +1,6 @@
 # github-admin
 
-Admin-only declarative GitHub ruleset automation for Agent Substrate repositories. Kept separate from `agent-substrate/github-automation` so PR tooling never holds `administration: write` or org-admin credentials.
+Admin-only declarative GitHub ruleset automation for Agent Substrate repositories. Kept separate from [`agent-substrate/github-automation`](https://github.com/agent-substrate/github-automation) so PR tooling never holds `administration: write` or org-admin credentials. See the [architecture and threat model](https://github.com/agent-substrate/github-automation/blob/main/docs/architecture.md) and [SECURITY.md](SECURITY.md).
 
 ## What It Manages
 
