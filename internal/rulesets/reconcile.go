@@ -126,7 +126,7 @@ func Plan(ctx context.Context, api API, cfg *config.RepoConfig) ([]PlannedAction
 			continue
 		}
 		cur := matches[0]
-		same, err := rulesetsEqual(cur, want)
+		same, err := RulesetsEqual(cur, want)
 		if err != nil {
 			return nil, fmt.Errorf("failed to compare ruleset %q: %w", name, err)
 		}
@@ -262,15 +262,95 @@ func adminBypassActors(enabled bool) []BypassActor {
 	return []BypassActor{{ActorID: 5, ActorType: "RepositoryRole", BypassMode: "always"}}
 }
 
-type statusCheck struct {
+// StatusCheck represents one required status check entry in a ruleset
+type StatusCheck struct {
 	Context       string `json:"context"`
 	IntegrationID *int64 `json:"integration_id"`
 }
 
-type requiredStatusChecksParameters struct {
+// RequiredStatusChecksParameters holds GitHub required_status_checks rule parameters
+type RequiredStatusChecksParameters struct {
 	DoNotEnforceOnCreate             bool          `json:"do_not_enforce_on_create"`
 	StrictRequiredStatusChecksPolicy bool          `json:"strict_required_status_checks_policy"`
-	RequiredStatusChecks             []statusCheck `json:"required_status_checks"`
+	RequiredStatusChecks             []StatusCheck `json:"required_status_checks"`
+}
+
+// PullRequestParameters holds the baseline GitHub pull_request rule parameters
+type PullRequestParameters struct {
+	RequiredApprovingReviewCount   int      `json:"required_approving_review_count"`
+	DismissStaleReviewsOnPush      bool     `json:"dismiss_stale_reviews_on_push"`
+	RequireCodeOwnerReview         bool     `json:"require_code_owner_review"`
+	RequireLastPushApproval        bool     `json:"require_last_push_approval"`
+	RequiredReviewThreadResolution bool     `json:"required_review_thread_resolution"`
+	AllowedMergeMethods            []string `json:"allowed_merge_methods"`
+}
+
+// BaselineMergeQueueParameters returns the default SQUASH merge queue settings for onboarded repos
+func BaselineMergeQueueParameters() config.MergeQueueParameters {
+	return config.MergeQueueParameters{
+		CheckResponseTimeoutMinutes: 60,
+		GroupingStrategy:            "ALLGREEN",
+		MaxEntriesToBuild:           5,
+		MaxEntriesToMerge:           5,
+		MergeMethod:                 "SQUASH",
+		MinEntriesToMerge:           1,
+		MinEntriesToMergeWaitMins:   5,
+	}
+}
+
+// BaselineProtectMain returns the default protect-main ruleset matching repo-template
+func BaselineProtectMain(adminBypass bool) (Ruleset, error) {
+	prParams, err := json.Marshal(PullRequestParameters{
+		RequiredApprovingReviewCount:   0,
+		DismissStaleReviewsOnPush:      true,
+		RequireCodeOwnerReview:         false,
+		RequireLastPushApproval:        false,
+		RequiredReviewThreadResolution: false,
+		AllowedMergeMethods:            []string{"squash"},
+	})
+	if err != nil {
+		return Ruleset{}, err
+	}
+	mqParams, err := json.Marshal(BaselineMergeQueueParameters())
+	if err != nil {
+		return Ruleset{}, err
+	}
+	return Ruleset{
+		Name:         "protect-main",
+		Target:       "branch",
+		Enforcement:  "active",
+		BypassActors: adminBypassActors(adminBypass),
+		Conditions: Conditions{
+			RefName: RefNameCondition{
+				Include: []string{"~DEFAULT_BRANCH"},
+				Exclude: []string{},
+			},
+		},
+		Rules: []Rule{
+			{Type: "deletion"},
+			{Type: "non_fast_forward"},
+			{Type: "pull_request", Parameters: prParams},
+			{Type: "merge_queue", Parameters: mqParams},
+		},
+	}, nil
+}
+
+// BaselineRequireOwners returns the default require-owners ruleset pinned to integrationID
+func BaselineRequireOwners(adminBypass bool, integrationID int64) (Ruleset, error) {
+	if integrationID <= 0 {
+		return Ruleset{}, fmt.Errorf("owners integration_id must be > 0, got %d", integrationID)
+	}
+	return buildRequireOwnersRuleset(&config.RepoConfig{
+		AdminBypass: adminBypass,
+		RequireOwners: config.RequireOwnersConfig{
+			Enabled:       true,
+			RulesetName:   "require-owners",
+			Context:       "owners",
+			IntegrationID: integrationID,
+			Include:       []string{"~DEFAULT_BRANCH"},
+			Exclude:       []string{},
+		},
+	})
 }
 
 func buildReleaseMergeQueueRuleset(cfg *config.RepoConfig, branch string) (Ruleset, error) {
@@ -295,10 +375,10 @@ func buildReleaseMergeQueueRuleset(cfg *config.RepoConfig, branch string) (Rules
 
 func buildRequireOwnersRuleset(cfg *config.RepoConfig) (Ruleset, error) {
 	integrationID := cfg.RequireOwners.IntegrationID
-	params, err := json.Marshal(requiredStatusChecksParameters{
+	params, err := json.Marshal(RequiredStatusChecksParameters{
 		DoNotEnforceOnCreate:             true,
 		StrictRequiredStatusChecksPolicy: false,
-		RequiredStatusChecks: []statusCheck{{
+		RequiredStatusChecks: []StatusCheck{{
 			Context:       cfg.RequireOwners.Context,
 			IntegrationID: &integrationID,
 		}},
@@ -323,7 +403,8 @@ func buildRequireOwnersRuleset(cfg *config.RepoConfig) (Ruleset, error) {
 	}, nil
 }
 
-func rulesetsEqual(current, desired Ruleset) (bool, error) {
+// RulesetsEqual reports whether current matches desired for all managed ruleset fields
+func RulesetsEqual(current, desired Ruleset) (bool, error) {
 	if current.Name != desired.Name || current.Target != desired.Target || current.Enforcement != desired.Enforcement {
 		return false, nil
 	}
@@ -412,14 +493,14 @@ func ruleParamsEqual(current, desired json.RawMessage) (bool, error) {
 }
 
 func statusChecksEqual(current, desired json.RawMessage) (bool, error) {
-	var cur, want []statusCheck
+	var cur, want []StatusCheck
 	if err := json.Unmarshal(current, &cur); err != nil {
 		return false, err
 	}
 	if err := json.Unmarshal(desired, &want); err != nil {
 		return false, err
 	}
-	cmpCheck := func(a, b statusCheck) int {
+	cmpCheck := func(a, b StatusCheck) int {
 		return cmp.Or(
 			cmp.Compare(a.Context, b.Context),
 			compareOptionalInt64(a.IntegrationID, b.IntegrationID),
@@ -427,7 +508,7 @@ func statusChecksEqual(current, desired json.RawMessage) (bool, error) {
 	}
 	slices.SortFunc(cur, cmpCheck)
 	slices.SortFunc(want, cmpCheck)
-	return slices.EqualFunc(cur, want, func(a, b statusCheck) bool {
+	return slices.EqualFunc(cur, want, func(a, b StatusCheck) bool {
 		return cmpCheck(a, b) == 0
 	}), nil
 }

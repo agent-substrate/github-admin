@@ -89,6 +89,29 @@ type Client struct {
 
 var errRedirectRefused = errors.New("redirect refused")
 
+// APIError records a non-2xx HTTP response from the GitHub API
+type APIError struct {
+	Method     string
+	URL        string
+	StatusCode int
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("github api %s %s returned %d: %s", e.Method, e.URL, e.StatusCode, e.Body)
+}
+
+// IsNotFound reports whether err is a GitHub API 404 response
+func IsNotFound(err error) bool {
+	return IsStatus(err, http.StatusNotFound)
+}
+
+// IsStatus reports whether err is a GitHub API response with HTTP status code
+func IsStatus(err error, code int) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == code
+}
+
 // NewClient constructs a GitHub rulesets API client.
 // Non-loopback base URLs must use https.
 func NewClient(token string, baseURL string) (*Client, error) {
@@ -264,7 +287,12 @@ func (c *Client) doJSONOnce(ctx context.Context, method, rawURL string, encoded 
 		return resp.Header, 0, false, fmt.Errorf("github api %s %s response exceeded %d bytes", method, rawURL, c.maxResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.Header, resp.StatusCode, false, fmt.Errorf("github api %s %s returned %d: %s", method, rawURL, resp.StatusCode, strings.TrimSpace(string(data)))
+		return resp.Header, resp.StatusCode, false, &APIError{
+			Method:     method,
+			URL:        rawURL,
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(data)),
+		}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {

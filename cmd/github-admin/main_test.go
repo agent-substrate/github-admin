@@ -31,14 +31,20 @@ func TestCLIHelpAndErrors(t *testing.T) {
 	if err := run(context.Background(), []string{"help"}, &out, &errBuf); err != nil {
 		t.Fatalf("unexpected error for help: %v", err)
 	}
-	if !strings.Contains(out.String(), "plan") || !strings.Contains(out.String(), "apply") {
-		t.Errorf("expected plan and apply in help output, got:\n%s", out.String())
+	if !strings.Contains(out.String(), "plan") || !strings.Contains(out.String(), "apply") || !strings.Contains(out.String(), "onboard") || !strings.Contains(out.String(), "audit") {
+		t.Errorf("expected plan, apply, onboard, and audit in help output, got:\n%s", out.String())
 	}
 	if err := run(context.Background(), []string{"plan"}, &out, &errBuf); err == nil {
 		t.Fatal("expected error when --config is omitted")
 	}
 	if err := run(context.Background(), []string{"plan", "--config=config/substrate.yaml", "--dry-run=false"}, &out, &errBuf); err == nil {
 		t.Fatal("expected error when --dry-run is passed to plan")
+	}
+	if err := run(context.Background(), []string{"audit", "--org-config=config/orgs/agent-substrate.yaml", "--dry-run=false"}, &out, &errBuf); err == nil {
+		t.Fatal("expected error when --dry-run=false is passed to audit without --fix")
+	}
+	if err := run(context.Background(), []string{"onboard", "--org-config=config/orgs/agent-substrate.yaml", "--repo=foo", "--include-pr-gate=maybe"}, &out, &errBuf); err == nil {
+		t.Fatal("expected error for invalid --include-pr-gate")
 	}
 }
 
