@@ -281,7 +281,7 @@ func detectAndValidatePRGateWorkflow(ctx context.Context, api API, org *config.O
 	return true, nil, nil
 }
 
-func checkAndFixActionsPolicies(ctx context.Context, api API, owner, repo string, includePRGate, apply bool) ([]Finding, error) {
+func checkAndFixActionsPolicies(ctx context.Context, api API, owner, repo string, nudgeValid, includePRGate, apply bool) ([]Finding, error) {
 	scope := owner + "/" + repo
 	policies, err := api.ListActionsPolicies(ctx, owner, repo)
 	if err != nil {
@@ -318,6 +318,16 @@ func checkAndFixActionsPolicies(ctx context.Context, api API, owner, repo string
 				Message: fmt.Sprintf("unexpected active Actions policy %q allows pull_request_target", p.Name),
 			})
 		}
+	}
+
+	if !nudgeValid {
+		findings = append(findings, Finding{
+			Scope:   scope,
+			Check:   "actions-policy",
+			Status:  StatusDrift,
+			Message: fmt.Sprintf("refusing to enable %s while %s is missing or invalid", ActionsPolicyName, nudgeWorkflowPath),
+		})
+		return findings, nil
 	}
 
 	switch len(matched) {
@@ -407,7 +417,30 @@ func checkClassicBranchProtection(ctx context.Context, api API, owner, repo, bra
 	}, nil
 }
 
-func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig, repo, defaultBranch string, repoCfg EnrolledRepoConfig, apply bool) ([]Finding, error) {
+func resolveManagedBranches(ctx context.Context, api API, owner, repo, defaultBranch, branchesSpec string) ([]string, error) {
+	trimmed := strings.TrimSpace(branchesSpec)
+	if trimmed == "" || trimmed == defaultBranch {
+		return []string{defaultBranch}, nil
+	}
+	patterns := splitBranchPatterns(trimmed)
+	liveBranches, err := api.ListBranches(ctx, owner, repo)
+	if err != nil {
+		return nil, fmt.Errorf("list branches for %s/%s: %w", owner, repo, err)
+	}
+	var matched []string
+	for _, br := range liveBranches {
+		if matchBranchPatterns(br, patterns) {
+			matched = append(matched, br)
+		}
+	}
+	slices.Sort(matched)
+	if len(matched) == 0 {
+		return []string{defaultBranch}, nil
+	}
+	return matched, nil
+}
+
+func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig, repo, defaultBranch string, managedBranches []string, repoCfg EnrolledRepoConfig, allowCreateRequireOwners, apply bool) ([]Finding, error) {
 	scope := org.Owner + "/" + repo
 	existing, err := api.ListRulesets(ctx, org.Owner, repo)
 	if err != nil {
@@ -415,13 +448,16 @@ func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig
 	}
 
 	var findings []Finding
-	nonBaselineConfig := (repoCfg.Branches != "" && repoCfg.Branches != defaultBranch) ||
+	trimmedBranches := strings.TrimSpace(repoCfg.Branches)
+	nonBaselineConfig := (trimmedBranches != "" && trimmedBranches != defaultBranch) ||
 		(repoCfg.MergeMethod != "" && repoCfg.MergeMethod != defaultMergeMethod) ||
 		repoCfg.AutoMerge
 
 	switch {
 	case org.HasCustomRulesets(repo):
-		findings = append(findings, checkCustomRepoRulesetInvariants(scope, existing, defaultBranch, repoCfg.MergeMethod, org.OwnersAppID)...)
+		for _, br := range managedBranches {
+			findings = append(findings, checkCustomRepoRulesetInvariants(scope, existing, br, defaultBranch, repoCfg.MergeMethod, org.OwnersAppID, org.AdminBypass)...)
+		}
 	case nonBaselineConfig:
 		findings = append(findings, Finding{
 			Scope:   scope,
@@ -429,7 +465,9 @@ func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig
 			Status:  StatusDrift,
 			Message: fmt.Sprintf("repo uses non-baseline repos.json config (branches=%q, merge_method=%q, auto_merge=%v); add %q to custom_rulesets_repos instead of applying baseline rulesets", repoCfg.Branches, repoCfg.MergeMethod, repoCfg.AutoMerge, repo),
 		})
-		findings = append(findings, checkCustomRepoRulesetInvariants(scope, existing, defaultBranch, repoCfg.MergeMethod, org.OwnersAppID)...)
+		for _, br := range managedBranches {
+			findings = append(findings, checkCustomRepoRulesetInvariants(scope, existing, br, defaultBranch, repoCfg.MergeMethod, org.OwnersAppID, org.AdminBypass)...)
+		}
 	default:
 		wantProtect, err := rulesets.BaselineProtectMain(org.AdminBypass)
 		if err != nil {
@@ -440,6 +478,18 @@ func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig
 			return nil, err
 		}
 		for _, want := range []rulesets.Ruleset{wantProtect, wantOwners} {
+			if want.Name == "require-owners" && !allowCreateRequireOwners {
+				hasExisting := slices.ContainsFunc(existing, func(rs rulesets.Ruleset) bool { return rs.Name == want.Name })
+				if !hasExisting {
+					findings = append(findings, Finding{
+						Scope:   scope,
+						Check:   "ruleset:require-owners",
+						Status:  StatusDrift,
+						Message: "skipping require-owners creation until root OWNERS and automation-nudge.yaml are valid",
+					})
+					continue
+				}
+			}
 			f, updated, err := reconcileOneRuleset(ctx, api, org.Owner, repo, existing, want, apply)
 			if err != nil {
 				return nil, err
@@ -503,7 +553,11 @@ func extraRulesetConfigReason(current, desired rulesets.Ruleset) string {
 		switch r.Type {
 		case "required_status_checks":
 			var curP, wantP rulesets.RequiredStatusChecksParameters
-			if err := json.Unmarshal(r.Parameters, &curP); err == nil && json.Unmarshal(wantRule.Parameters, &wantP) == nil {
+			if err := json.Unmarshal(r.Parameters, &curP); err != nil {
+				extraRules = append(extraRules, r.Type+"(unreadable)")
+				continue
+			}
+			if err := json.Unmarshal(wantRule.Parameters, &wantP); err == nil {
 				wantCtx := make(map[string]bool, len(wantP.RequiredStatusChecks))
 				for _, sc := range wantP.RequiredStatusChecks {
 					wantCtx[sc.Context] = true
@@ -516,7 +570,11 @@ func extraRulesetConfigReason(current, desired rulesets.Ruleset) string {
 			}
 		case "pull_request":
 			var curP, wantP rulesets.PullRequestParameters
-			if err := json.Unmarshal(r.Parameters, &curP); err == nil && json.Unmarshal(wantRule.Parameters, &wantP) == nil {
+			if err := json.Unmarshal(r.Parameters, &curP); err != nil {
+				extraRules = append(extraRules, r.Type+"(unreadable)")
+				continue
+			}
+			if err := json.Unmarshal(wantRule.Parameters, &wantP); err == nil {
 				if curP.RequiredApprovingReviewCount > wantP.RequiredApprovingReviewCount {
 					stricterPR = append(stricterPR, fmt.Sprintf("required_approving_review_count=%d", curP.RequiredApprovingReviewCount))
 				}
@@ -667,34 +725,65 @@ func reconcileOneRuleset(ctx context.Context, api API, owner, repo string, exist
 	}
 }
 
-func refExcludeMatchesBranch(pat, branchRef string) bool {
-	if pat == "~DEFAULT_BRANCH" || pat == "~ALL" || pat == branchRef {
+func refExcludeMatchesBranch(pat, branchRef string, isDefault bool) bool {
+	if (isDefault && pat == "~DEFAULT_BRANCH") || pat == "~ALL" || pat == branchRef {
 		return true
 	}
-	// Fail closed on GitHub fnmatch recursive globs or malformed patterns.
-	if strings.Contains(pat, "**") {
+	// Fail closed on GitHub fnmatch syntax beyond simple single-segment globs.
+	if strings.Contains(pat, "**") || strings.ContainsAny(pat, `{[\`) {
 		return true
 	}
 	matched, err := path.Match(pat, branchRef)
 	return err != nil || matched
 }
 
-func rulesetCoversDefaultBranch(rs rulesets.Ruleset, defaultBranch string) bool {
+func refIncludeMatchesBranch(pat, branchRef string, isDefault bool) bool {
+	if (isDefault && pat == "~DEFAULT_BRANCH") || pat == "~ALL" || pat == branchRef {
+		return true
+	}
+	if strings.Contains(pat, "**") || strings.ContainsAny(pat, `{[\`) {
+		return false
+	}
+	matched, err := path.Match(pat, branchRef)
+	return err == nil && matched
+}
+
+func rulesetCoversBranch(rs rulesets.Ruleset, branch, defaultBranch string) bool {
 	if rs.Target != "branch" || rs.Enforcement != "active" {
 		return false
 	}
-	branchRef := "refs/heads/" + defaultBranch
+	isDefault := branch == defaultBranch
+	branchRef := "refs/heads/" + branch
 	for _, exc := range rs.Conditions.RefName.Exclude {
-		if refExcludeMatchesBranch(exc, branchRef) {
+		if refExcludeMatchesBranch(exc, branchRef, isDefault) {
 			return false
 		}
 	}
-	return slices.Contains(rs.Conditions.RefName.Include, "~DEFAULT_BRANCH") ||
-		slices.Contains(rs.Conditions.RefName.Include, "~ALL") ||
-		slices.Contains(rs.Conditions.RefName.Include, branchRef)
+	for _, inc := range rs.Conditions.RefName.Include {
+		if refIncludeMatchesBranch(inc, branchRef, isDefault) {
+			return true
+		}
+	}
+	return false
 }
 
-func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset, defaultBranch, mergeMethod string, ownersAppID int64) []Finding {
+func rulesetCoversDefaultBranch(rs rulesets.Ruleset, defaultBranch string) bool {
+	return rulesetCoversBranch(rs, defaultBranch, defaultBranch)
+}
+
+func unexpectedBypassActors(actors []rulesets.BypassActor, adminBypass bool) []string {
+	var bad []string
+	for _, a := range actors {
+		if adminBypass && a.ActorType == "RepositoryRole" && a.ActorID == 5 && a.BypassMode == "always" {
+			continue
+		}
+		bad = append(bad, fmt.Sprintf("%s:%d(%s)", a.ActorType, a.ActorID, a.BypassMode))
+	}
+	slices.Sort(bad)
+	return bad
+}
+
+func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset, branch, defaultBranch, mergeMethod string, ownersAppID int64, adminBypass bool) []Finding {
 	var (
 		hasPinnedOwners bool
 		hasDeletion     bool
@@ -702,21 +791,27 @@ func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset,
 		hasPullRequest  bool
 		hasMergeQueue   bool
 		mergeQueueOK    bool
+		bypassIssues    []string
 	)
 	for _, rs := range existing {
-		if !rulesetCoversDefaultBranch(rs, defaultBranch) {
+		if !rulesetCoversBranch(rs, branch, defaultBranch) {
 			continue
 		}
+		carriesInvariant := false
 		for _, r := range rs.Rules {
 			switch r.Type {
 			case "deletion":
 				hasDeletion = true
+				carriesInvariant = true
 			case "non_fast_forward":
 				hasNonFF = true
+				carriesInvariant = true
 			case "pull_request":
 				hasPullRequest = true
+				carriesInvariant = true
 			case "merge_queue":
 				hasMergeQueue = true
+				carriesInvariant = true
 				var mq config.MergeQueueParameters
 				if err := json.Unmarshal(r.Parameters, &mq); err == nil {
 					if mergeMethod == "" || mq.MergeMethod == mergeMethod {
@@ -731,41 +826,56 @@ func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset,
 				for _, sc := range params.RequiredStatusChecks {
 					if sc.Context == "owners" && sc.IntegrationID != nil && *sc.IntegrationID == ownersAppID {
 						hasPinnedOwners = true
+						carriesInvariant = true
 					}
 				}
+			}
+		}
+		if carriesInvariant {
+			if bad := unexpectedBypassActors(rs.BypassActors, adminBypass); len(bad) > 0 {
+				bypassIssues = append(bypassIssues, fmt.Sprintf("ruleset %q has unexpected bypass_actors [%s]", rs.Name, strings.Join(bad, ", ")))
 			}
 		}
 	}
 
 	var issues []string
 	if !hasPinnedOwners {
-		issues = append(issues, fmt.Sprintf("no active default-branch ruleset pins owners check to integration_id %d", ownersAppID))
+		issues = append(issues, fmt.Sprintf("no active ruleset on %q pins owners check to integration_id %d", branch, ownersAppID))
 	}
 	if !hasDeletion {
-		issues = append(issues, "missing deletion protection on default branch")
+		issues = append(issues, fmt.Sprintf("missing deletion protection on %q", branch))
 	}
 	if !hasNonFF {
-		issues = append(issues, "missing non_fast_forward protection on default branch")
+		issues = append(issues, fmt.Sprintf("missing non_fast_forward protection on %q", branch))
 	}
 	if !hasPullRequest {
-		issues = append(issues, "missing pull_request rule on default branch")
+		issues = append(issues, fmt.Sprintf("missing pull_request rule on %q", branch))
 	}
 	if !hasMergeQueue {
-		issues = append(issues, "missing merge_queue on default branch")
+		issues = append(issues, fmt.Sprintf("missing merge_queue on %q", branch))
 	} else if !mergeQueueOK {
-		issues = append(issues, fmt.Sprintf("merge_queue merge_method does not match configured %q", mergeMethod))
+		issues = append(issues, fmt.Sprintf("merge_queue merge_method on %q does not match configured %q", branch, mergeMethod))
+	}
+	if len(bypassIssues) > 0 {
+		slices.Sort(bypassIssues)
+		issues = append(issues, bypassIssues...)
+	}
+
+	checkName := "rulesets:custom"
+	if branch != defaultBranch {
+		checkName = "rulesets:custom:" + branch
 	}
 	if len(issues) == 0 {
 		return []Finding{{
 			Scope:   scope,
-			Check:   "rulesets:custom",
+			Check:   checkName,
 			Status:  StatusOK,
-			Message: "custom rulesets satisfy owners pin, deletion, non_fast_forward, pull_request, and merge_queue invariants",
+			Message: fmt.Sprintf("custom rulesets on %q satisfy owners pin, deletion, non_fast_forward, pull_request, merge_queue, and bypass invariants", branch),
 		}}
 	}
 	return []Finding{{
 		Scope:   scope,
-		Check:   "rulesets:custom",
+		Check:   checkName,
 		Status:  StatusDrift,
 		Message: strings.Join(issues, "; "),
 	}}
@@ -886,7 +996,7 @@ func checkTruncatedRootOwners(ctx context.Context, api API, owner, repo string, 
 	}, nil
 }
 
-func checkCallerWorkflows(ctx context.Context, api API, org *config.OrgConfig, repo string, snap *repoTreeSnapshot) ([]Finding, error) {
+func checkCallerWorkflows(ctx context.Context, api API, org *config.OrgConfig, repo string, snap *repoTreeSnapshot) ([]Finding, bool, error) {
 	scope := org.Owner + "/" + repo
 	checks := []struct {
 		path     string
@@ -911,6 +1021,7 @@ func checkCallerWorkflows(ctx context.Context, api API, org *config.OrgConfig, r
 	}
 
 	var issues []string
+	nudgeValid := false
 	for _, c := range checks {
 		entry, exists := snap.byPath[c.path]
 		if !exists {
@@ -923,14 +1034,18 @@ func checkCallerWorkflows(ctx context.Context, api API, org *config.OrgConfig, r
 		}
 		cf, err := api.GetContent(ctx, org.Owner, repo, snap.headSHA, c.path)
 		if err != nil {
-			return nil, fmt.Errorf("read %s from %s: %w", c.path, scope, err)
+			return nil, false, fmt.Errorf("read %s from %s: %w", c.path, scope, err)
 		}
 		data, err := cf.DecodeBytes()
 		if err != nil {
 			issues = append(issues, fmt.Sprintf("%s: %v", c.path, err))
 			continue
 		}
-		for _, msg := range c.validate(data) {
+		errs := c.validate(data)
+		if len(errs) == 0 && c.path == nudgeWorkflowPath {
+			nudgeValid = true
+		}
+		for _, msg := range errs {
 			issues = append(issues, fmt.Sprintf("%s: %s", c.path, msg))
 		}
 	}
@@ -940,14 +1055,14 @@ func checkCallerWorkflows(ctx context.Context, api API, org *config.OrgConfig, r
 			Check:   "workflows",
 			Status:  StatusDrift,
 			Message: strings.Join(issues, "; "),
-		}}, nil
+		}}, nudgeValid, nil
 	}
 	return []Finding{{
 		Scope:   scope,
 		Check:   "workflows",
 		Status:  StatusOK,
 		Message: "required caller workflows valid for " + org.Owner,
-	}}, nil
+	}}, nudgeValid, nil
 }
 
 func checkWorkflowActive(ctx context.Context, api API, owner, repo, workflowFile string, apply bool) (Finding, error) {

@@ -191,6 +191,19 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 		return res, err
 	}
 
+	// Validate OWNERS and caller workflows BEFORE enabling pull_request_target policy or require-owners.
+	fOwners, err := checkOwnersTree(ctx, api, org.Owner, repo.Name, snap)
+	if err != nil {
+		return res, err
+	}
+	res.Findings = append(res.Findings, fOwners)
+
+	fWorkflows, nudgeValid, err := checkCallerWorkflows(ctx, api, org, repo.Name, snap)
+	if err != nil {
+		return res, err
+	}
+	res.Findings = append(res.Findings, fWorkflows...)
+
 	var includePRGate bool
 	if opts.IncludePRGate != nil {
 		includePRGate = *opts.IncludePRGate
@@ -223,35 +236,30 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 		includePRGate = detected
 	}
 
-	fPolicies, err := checkAndFixActionsPolicies(ctx, api, org.Owner, repo.Name, includePRGate, apply)
+	fPolicies, err := checkAndFixActionsPolicies(ctx, api, org.Owner, repo.Name, nudgeValid, includePRGate, apply)
 	if err != nil {
 		return res, err
 	}
 	res.Findings = append(res.Findings, fPolicies...)
 
-	fClassic, err := checkClassicBranchProtection(ctx, api, org.Owner, repo.Name, defaultBranch)
+	managedBranches, err := resolveManagedBranches(ctx, api, org.Owner, repo.Name, defaultBranch, repoCfg.Branches)
 	if err != nil {
 		return res, err
 	}
-	res.Findings = append(res.Findings, fClassic)
+	for _, br := range managedBranches {
+		fClassic, err := checkClassicBranchProtection(ctx, api, org.Owner, repo.Name, br)
+		if err != nil {
+			return res, err
+		}
+		res.Findings = append(res.Findings, fClassic)
+	}
 
-	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repo.Name, defaultBranch, repoCfg, apply)
+	allowCreateRequireOwners := fOwners.Status == StatusOK && nudgeValid
+	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repo.Name, defaultBranch, managedBranches, repoCfg, allowCreateRequireOwners, apply)
 	if err != nil {
 		return res, err
 	}
 	res.Findings = append(res.Findings, fRulesets...)
-
-	fOwners, err := checkOwnersTree(ctx, api, org.Owner, repo.Name, snap)
-	if err != nil {
-		return res, err
-	}
-	res.Findings = append(res.Findings, fOwners)
-
-	fWorkflows, err := checkCallerWorkflows(ctx, api, org, repo.Name, snap)
-	if err != nil {
-		return res, err
-	}
-	res.Findings = append(res.Findings, fWorkflows...)
 
 	return res, nil
 }

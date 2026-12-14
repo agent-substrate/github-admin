@@ -87,7 +87,11 @@ func TestOrgClientMethods(t *testing.T) {
 			gotSetRepos = body.SelectedRepositoryIDs
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/org/r1/branches/main/protection":
-			http.NotFound(w, r)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Branch not protected"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/org/r1/branches/missing/protection":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/org/r1/branches/legacy/protection":
 			_, _ = w.Write([]byte(`{"url":"..."}`))
 		case r.Method == http.MethodGet && r.URL.RequestURI() == "/orgs/org/rulesets?per_page=100":
@@ -187,6 +191,9 @@ func TestOrgClientMethods(t *testing.T) {
 	hasClassic, err := c.HasClassicBranchProtection(ctx, "org", "r1", "main")
 	if err != nil || hasClassic {
 		t.Fatalf("HasClassicBranchProtection(main) = %v, %v", hasClassic, err)
+	}
+	if _, err := c.HasClassicBranchProtection(ctx, "org", "r1", "missing"); err == nil {
+		t.Fatal("expected generic 404 Not Found on branch protection to fail closed")
 	}
 	hasClassic, err = c.HasClassicBranchProtection(ctx, "org", "r1", "legacy")
 	if err != nil || !hasClassic {

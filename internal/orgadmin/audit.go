@@ -313,6 +313,18 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 		return findings, err
 	}
 
+	fOwners, err := checkOwnersTree(ctx, api, org.Owner, repoName, snap)
+	if err != nil {
+		return findings, err
+	}
+	findings = append(findings, fOwners)
+
+	fWorkflows, nudgeValid, err := checkCallerWorkflows(ctx, api, org, repoName, snap)
+	if err != nil {
+		return findings, err
+	}
+	findings = append(findings, fWorkflows...)
+
 	includePRGate, prGateFinding, err := detectAndValidatePRGateWorkflow(ctx, api, org, repoName, snap)
 	if err != nil {
 		return findings, err
@@ -321,37 +333,31 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 		findings = append(findings, *prGateFinding)
 	}
 
-	fPolicies, err := checkAndFixActionsPolicies(ctx, api, org.Owner, repoName, includePRGate, apply)
+	fPolicies, err := checkAndFixActionsPolicies(ctx, api, org.Owner, repoName, nudgeValid, includePRGate, apply)
 	if err != nil {
 		return findings, err
 	}
 	findings = append(findings, fPolicies...)
 
-	fClassic, err := checkClassicBranchProtection(ctx, api, org.Owner, repoName, defaultBranch)
+	managedBranches, err := resolveManagedBranches(ctx, api, org.Owner, repoName, defaultBranch, repoCfg.Branches)
 	if err != nil {
 		return findings, err
 	}
-	findings = append(findings, fClassic)
+	for _, br := range managedBranches {
+		fClassic, err := checkClassicBranchProtection(ctx, api, org.Owner, repoName, br)
+		if err != nil {
+			return findings, err
+		}
+		findings = append(findings, fClassic)
+	}
 
-	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repoName, defaultBranch, repoCfg, apply)
+	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repoName, defaultBranch, managedBranches, repoCfg, fOwners.Status == StatusOK && nudgeValid, apply)
 	if err != nil {
 		return findings, err
 	}
 	findings = append(findings, fRulesets...)
 
-	fOwners, err := checkOwnersTree(ctx, api, org.Owner, repoName, snap)
-	if err != nil {
-		return findings, err
-	}
-	findings = append(findings, fOwners)
-
-	fWorkflows, err := checkCallerWorkflows(ctx, api, org, repoName, snap)
-	if err != nil {
-		return findings, err
-	}
-	findings = append(findings, fWorkflows...)
-
-	for _, wf := range []string{"automation-nudge.yaml", "automation-sweep-nudge.yaml"} {
+	for _, wf := range []string{"automation-nudge.yaml", "automation-sweep-nudge.yaml", "owners-review-trigger.yaml", "retest.yaml"} {
 		fWF, err := checkWorkflowActive(ctx, api, org.Owner, repoName, wf, apply)
 		if err != nil {
 			return findings, err

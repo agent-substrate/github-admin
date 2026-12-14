@@ -53,6 +53,7 @@ type API interface {
 	UpdateRepositorySettings(ctx context.Context, owner, repo string, patch rulesets.RepositorySettingsPatch) (*rulesets.Repository, error)
 	CreateRepoFromTemplate(ctx context.Context, templateOwner, templateRepo, targetOwner, targetRepo, description string) (*rulesets.Repository, error)
 	ListPublicOrgRepos(ctx context.Context, org string) ([]rulesets.Repository, error)
+	ListBranches(ctx context.Context, owner, repo string) ([]string, error)
 	GetBranchHeadSHA(ctx context.Context, owner, repo, branch string) (string, error)
 	ListTree(ctx context.Context, owner, repo, sha string) ([]rulesets.TreeEntry, bool, error)
 	ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]rulesets.TreeEntry, bool, error)

@@ -470,15 +470,23 @@ func (c *Client) SetOrgSecretRepos(ctx context.Context, org, secretName string, 
 	return err
 }
 
-// HasClassicBranchProtection reports whether classic branch protection is enabled on branch
+// HasClassicBranchProtection reports whether classic branch protection is enabled on branch.
+// Only treats a 404 with GitHub's "Branch not protected" message as unprotected; missing branches or
+// permission errors return an error.
 func (c *Client) HasClassicBranchProtection(ctx context.Context, owner, repo, branch string) (bool, error) {
 	u := fmt.Sprintf("%s/repos/%s/%s/branches/%s/protection", c.baseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(branch))
 	_, err := c.doJSON(ctx, http.MethodGet, u, nil, nil)
 	if err == nil {
 		return true, nil
 	}
-	if IsNotFound(err) {
-		return false, nil
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+		var body struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(apiErr.Body), &body) == nil && strings.EqualFold(strings.TrimSpace(body.Message), "Branch not protected") {
+			return false, nil
+		}
 	}
 	return false, err
 }

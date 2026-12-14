@@ -378,6 +378,41 @@ func validateBranchesString(branches string) error {
 	return nil
 }
 
+func splitBranchPatterns(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	for i, p := range parts {
+		parts[i] = strings.TrimSpace(p)
+	}
+	return parts
+}
+
+func matchBranchPatterns(branch string, patterns []string) bool {
+	included := false
+	for _, raw := range patterns {
+		if raw == "" || raw == "!" || strings.HasPrefix(raw, "!!") || strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
+			return false
+		}
+		pat, excluded := strings.CutPrefix(raw, "!")
+		matched, err := path.Match(pat, branch)
+		if err != nil {
+			return false
+		}
+		if excluded {
+			if matched {
+				return false
+			}
+			continue
+		}
+		if matched {
+			included = true
+		}
+	}
+	return included
+}
+
 func validateBranchName(ref string) error {
 	if err := validateSingleLine(ref); err != nil {
 		return err

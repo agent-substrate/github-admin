@@ -40,11 +40,12 @@ const (
 )
 
 type parsedJob struct {
-	If      string         `yaml:"if"`
-	Uses    string         `yaml:"uses"`
-	With    map[string]any `yaml:"with"`
-	Secrets yaml.Node      `yaml:"secrets"`
-	Steps   yaml.Node      `yaml:"steps"`
+	If          string         `yaml:"if"`
+	Uses        string         `yaml:"uses"`
+	Permissions yaml.Node      `yaml:"permissions"`
+	With        map[string]any `yaml:"with"`
+	Secrets     yaml.Node      `yaml:"secrets"`
+	Steps       yaml.Node      `yaml:"steps"`
 }
 
 type workflowDoc struct {
@@ -82,10 +83,20 @@ func checkUniqueYAMLKeys(n *yaml.Node) error {
 	if n == nil {
 		return nil
 	}
+	if n.Kind == yaml.AliasNode {
+		return fmt.Errorf("YAML alias on line %d is not allowed", n.Line)
+	}
 	if n.Kind == yaml.MappingNode {
 		seen := make(map[string]struct{}, len(n.Content)/2)
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			k := n.Content[i]
+			// Reject non-scalar keys and merge keys before root.Decode so yaml.v3 cannot panic on unhashable keys.
+			if k.Kind != yaml.ScalarNode {
+				return fmt.Errorf("non-scalar YAML mapping key on line %d is not allowed", k.Line)
+			}
+			if k.Tag == "!!merge" || k.Value == "<<" {
+				return fmt.Errorf("YAML merge key '<<' on line %d is not allowed", k.Line)
+			}
 			keyStr := k.Value
 			if _, dup := seen[keyStr]; dup {
 				return fmt.Errorf("duplicate YAML key %q on line %d", keyStr, k.Line)
@@ -206,6 +217,9 @@ func validateAutomationNudgeWorkflow(data []byte, org *config.OrgConfig) []strin
 	foundNudgeJob := false
 	for _, name := range sortedJobNames(doc) {
 		job := doc.Jobs[name]
+		if job.Permissions.Kind != 0 {
+			errs = append(errs, fmt.Sprintf("job %q must not declare job-level permissions", name))
+		}
 		if job.Steps.Kind != 0 {
 			errs = append(errs, fmt.Sprintf("job %q must not define inline steps", name))
 			continue
@@ -249,6 +263,9 @@ func validateSweepNudgeWorkflow(data []byte) []string {
 	foundJob := false
 	for _, name := range sortedJobNames(doc) {
 		job := doc.Jobs[name]
+		if job.Permissions.Kind != 0 {
+			errs = append(errs, fmt.Sprintf("job %q must not declare job-level permissions", name))
+		}
 		if job.Steps.Kind != 0 {
 			errs = append(errs, fmt.Sprintf("job %q must not define inline steps", name))
 			continue
@@ -289,6 +306,9 @@ func validateReviewTriggerWorkflow(data []byte) []string {
 	hasStepJob := false
 	for _, name := range sortedJobNames(doc) {
 		job := doc.Jobs[name]
+		if job.Permissions.Kind != 0 {
+			errs = append(errs, fmt.Sprintf("job %q must not declare job-level permissions", name))
+		}
 		if job.Steps.Kind == yaml.SequenceNode && len(job.Steps.Content) > 0 {
 			hasStepJob = true
 		}
@@ -314,6 +334,9 @@ func validateRetestWorkflow(data []byte, org *config.OrgConfig) []string {
 	foundJob := false
 	for _, name := range sortedJobNames(doc) {
 		job := doc.Jobs[name]
+		if job.Permissions.Kind != 0 {
+			errs = append(errs, fmt.Sprintf("job %q must not declare job-level permissions", name))
+		}
 		if job.Steps.Kind != 0 {
 			errs = append(errs, fmt.Sprintf("job %q must not define inline steps", name))
 			continue
@@ -361,6 +384,9 @@ func validatePRGateWorkflow(data []byte, org *config.OrgConfig) []string {
 	foundJob := false
 	for _, name := range sortedJobNames(doc) {
 		job := doc.Jobs[name]
+		if job.Permissions.Kind != 0 {
+			errs = append(errs, fmt.Sprintf("job %q must not declare job-level permissions", name))
+		}
 		if job.Steps.Kind != 0 {
 			errs = append(errs, fmt.Sprintf("job %q must not define inline steps", name))
 			continue
