@@ -166,6 +166,8 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 			res.Enrolled = true
 			repoCfg = enrolledCfg
 		}
+	} else if !rulesets.IsNotFound(err) {
+		return res, fmt.Errorf("load %s/%s repos.json: %w", org.Owner, org.RunnerRepo, err)
 	}
 
 	fSettings, err := checkAndFixRepoSettings(ctx, api, org.Owner, repo, repoCfg.MergeMethod, apply)

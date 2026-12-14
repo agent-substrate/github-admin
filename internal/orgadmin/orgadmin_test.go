@@ -907,6 +907,32 @@ func TestRulesetGlobExcludeAndPullRequestInvariant(t *testing.T) {
 	if len(findings) != 1 || findings[0].Status != StatusDrift || !strings.Contains(findings[0].Message, "missing pull_request rule") {
 		t.Fatalf("expected missing pull_request rule drift, got %+v", findings)
 	}
+
+	// Extra required_status_checks context and wider ref_name include must refuse automatic overwrite.
+	roExtra := ro
+	roExtra.Conditions.RefName.Include = []string{"~DEFAULT_BRANCH", "refs/heads/release-*"}
+	id := int64(6176653)
+	extraParams, _ := json.Marshal(rulesets.RequiredStatusChecksParameters{
+		DoNotEnforceOnCreate: true,
+		RequiredStatusChecks: []rulesets.StatusCheck{
+			{Context: "owners", IntegrationID: &id},
+			{Context: "run-tests", IntegrationID: &id},
+		},
+	})
+	roExtra.Rules = []rulesets.Rule{{Type: "required_status_checks", Parameters: extraParams}}
+	reason := extraRulesetConfigReason(roExtra, ro)
+	if !strings.Contains(reason, "run-tests") || !strings.Contains(reason, "refs/heads/release-*") {
+		t.Fatalf("expected extra check context and ref pattern reason, got %q", reason)
+	}
+
+	// Zero-secret workflows must reject secrets: inherit.
+	org := testOrgConfig()
+	if errs := validateRetestWorkflow([]byte(validRetestYAML(org.OwnersBotLogin, org.MergeBotLogin)+"    secrets: inherit\n"), org); len(errs) == 0 {
+		t.Fatal("expected retest.yaml with secrets: inherit to fail validation")
+	}
+	if errs := validatePRGateWorkflow([]byte(validPRGateYAML(org.OwnersBotLogin, org.MergeBotLogin)+"    secrets: inherit\n"), org); len(errs) == 0 {
+		t.Fatal("expected pr-gate.yaml with secrets: inherit to fail validation")
+	}
 }
 
 func TestAuditSkipsSecretFixWhenEnrolledRepoMissing(t *testing.T) {

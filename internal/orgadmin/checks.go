@@ -71,9 +71,12 @@ func loadRepoTreeSnapshot(ctx context.Context, api API, owner, repo, headSHA str
 	}
 
 	// On truncated trees, walk root and .github/workflows non-recursively to inspect exact git modes.
-	rootEntries, _, err := api.ListTreeNonRecursive(ctx, owner, repo, headSHA)
+	rootEntries, rootTrunc, err := api.ListTreeNonRecursive(ctx, owner, repo, headSHA)
 	if err != nil {
 		return nil, fmt.Errorf("list root git tree for %s at %s: %w", scope, headSHA, err)
+	}
+	if rootTrunc {
+		return nil, fmt.Errorf("root git tree for %s at %s was truncated", scope, headSHA)
 	}
 	var ghDirSHA string
 	for _, e := range rootEntries {
@@ -83,9 +86,12 @@ func loadRepoTreeSnapshot(ctx context.Context, api API, owner, repo, headSHA str
 		}
 	}
 	if ghDirSHA != "" {
-		ghEntries, _, err := api.ListTreeNonRecursive(ctx, owner, repo, ghDirSHA)
+		ghEntries, ghTrunc, err := api.ListTreeNonRecursive(ctx, owner, repo, ghDirSHA)
 		if err != nil {
 			return nil, fmt.Errorf("list .github git tree for %s at %s: %w", scope, headSHA, err)
+		}
+		if ghTrunc {
+			return nil, fmt.Errorf(".github git tree for %s at %s was truncated", scope, headSHA)
 		}
 		var wfDirSHA string
 		for _, e := range ghEntries {
@@ -95,9 +101,12 @@ func loadRepoTreeSnapshot(ctx context.Context, api API, owner, repo, headSHA str
 			}
 		}
 		if wfDirSHA != "" {
-			wfEntries, _, err := api.ListTreeNonRecursive(ctx, owner, repo, wfDirSHA)
+			wfEntries, wfTrunc, err := api.ListTreeNonRecursive(ctx, owner, repo, wfDirSHA)
 			if err != nil {
 				return nil, fmt.Errorf("list .github/workflows git tree for %s at %s: %w", scope, headSHA, err)
+			}
+			if wfTrunc {
+				return nil, fmt.Errorf(".github/workflows git tree for %s at %s was truncated", scope, headSHA)
 			}
 			for _, e := range wfEntries {
 				snap.byPath[".github/workflows/"+e.Path] = e
@@ -112,7 +121,10 @@ func isRegularBlobEntry(e rulesets.TreeEntry) bool {
 }
 
 func checkRepoOwner(org *config.OrgConfig, repo *rulesets.Repository) error {
-	if repo.Owner.Login != "" && !strings.EqualFold(repo.Owner.Login, org.Owner) {
+	if repo.Owner.Login == "" {
+		return fmt.Errorf("repository %q response omitted owner.login", repo.Name)
+	}
+	if !strings.EqualFold(repo.Owner.Login, org.Owner) {
 		return fmt.Errorf("repository %q resolved to owner %q, expected %q (possible transferred-repo redirect)", repo.Name, repo.Owner.Login, org.Owner)
 	}
 	return nil
@@ -471,17 +483,53 @@ func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig
 	return findings, nil
 }
 
-// extraRulesetConfigReason returns a non-empty explanation when current has extra rule types or bypass
-// actors beyond desired so --fix does not silently drop repo-specific rules or bypasses.
+// extraRulesetConfigReason returns a non-empty explanation when current has extra rules, bypass actors,
+// ref patterns, required check contexts, or stricter pull_request settings beyond desired so --fix does
+// not silently drop repo-specific protections.
 func extraRulesetConfigReason(current, desired rulesets.Ruleset) string {
-	wantRuleTypes := make(map[string]bool, len(desired.Rules))
+	wantRuleByType := make(map[string]rulesets.Rule, len(desired.Rules))
 	for _, r := range desired.Rules {
-		wantRuleTypes[r.Type] = true
+		wantRuleByType[r.Type] = r
 	}
 	var extraRules []string
+	var extraChecks []string
+	var stricterPR []string
 	for _, r := range current.Rules {
-		if !wantRuleTypes[r.Type] {
+		wantRule, ok := wantRuleByType[r.Type]
+		if !ok {
 			extraRules = append(extraRules, r.Type)
+			continue
+		}
+		switch r.Type {
+		case "required_status_checks":
+			var curP, wantP rulesets.RequiredStatusChecksParameters
+			if err := json.Unmarshal(r.Parameters, &curP); err == nil && json.Unmarshal(wantRule.Parameters, &wantP) == nil {
+				wantCtx := make(map[string]bool, len(wantP.RequiredStatusChecks))
+				for _, sc := range wantP.RequiredStatusChecks {
+					wantCtx[sc.Context] = true
+				}
+				for _, sc := range curP.RequiredStatusChecks {
+					if !wantCtx[sc.Context] {
+						extraChecks = append(extraChecks, sc.Context)
+					}
+				}
+			}
+		case "pull_request":
+			var curP, wantP rulesets.PullRequestParameters
+			if err := json.Unmarshal(r.Parameters, &curP); err == nil && json.Unmarshal(wantRule.Parameters, &wantP) == nil {
+				if curP.RequiredApprovingReviewCount > wantP.RequiredApprovingReviewCount {
+					stricterPR = append(stricterPR, fmt.Sprintf("required_approving_review_count=%d", curP.RequiredApprovingReviewCount))
+				}
+				if curP.RequireCodeOwnerReview && !wantP.RequireCodeOwnerReview {
+					stricterPR = append(stricterPR, "require_code_owner_review=true")
+				}
+				if curP.RequireLastPushApproval && !wantP.RequireLastPushApproval {
+					stricterPR = append(stricterPR, "require_last_push_approval=true")
+				}
+				if curP.RequiredReviewThreadResolution && !wantP.RequiredReviewThreadResolution {
+					stricterPR = append(stricterPR, "required_review_thread_resolution=true")
+				}
+			}
 		}
 	}
 	var extraActors []string
@@ -490,14 +538,37 @@ func extraRulesetConfigReason(current, desired rulesets.Ruleset) string {
 			extraActors = append(extraActors, fmt.Sprintf("%s:%d(%s)", a.ActorType, a.ActorID, a.BypassMode))
 		}
 	}
+	var extraRefs []string
+	for _, inc := range current.Conditions.RefName.Include {
+		if !slices.Contains(desired.Conditions.RefName.Include, inc) {
+			extraRefs = append(extraRefs, "include:"+inc)
+		}
+	}
+	for _, exc := range current.Conditions.RefName.Exclude {
+		if !slices.Contains(desired.Conditions.RefName.Exclude, exc) {
+			extraRefs = append(extraRefs, "exclude:"+exc)
+		}
+	}
 	var parts []string
 	if len(extraRules) > 0 {
 		slices.Sort(extraRules)
 		parts = append(parts, "extra rules ["+strings.Join(extraRules, ", ")+"]")
 	}
+	if len(extraChecks) > 0 {
+		slices.Sort(extraChecks)
+		parts = append(parts, "extra required checks ["+strings.Join(extraChecks, ", ")+"]")
+	}
+	if len(stricterPR) > 0 {
+		slices.Sort(stricterPR)
+		parts = append(parts, "stricter pull_request ["+strings.Join(stricterPR, ", ")+"]")
+	}
 	if len(extraActors) > 0 {
 		slices.Sort(extraActors)
 		parts = append(parts, "extra bypass_actors ["+strings.Join(extraActors, ", ")+"]")
+	}
+	if len(extraRefs) > 0 {
+		slices.Sort(extraRefs)
+		parts = append(parts, "extra ref patterns ["+strings.Join(extraRefs, ", ")+"]")
 	}
 	return strings.Join(parts, "; ")
 }

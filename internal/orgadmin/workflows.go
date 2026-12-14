@@ -324,6 +324,9 @@ func validateRetestWorkflow(data []byte, org *config.OrgConfig) []string {
 			continue
 		}
 		foundJob = true
+		if job.Secrets.Kind != 0 {
+			errs = append(errs, fmt.Sprintf("job %q must not pass secrets to retest.yaml", name))
+		}
 		if autoRef, _ := job.With["automation_ref"].(string); autoRef != ref {
 			errs = append(errs, fmt.Sprintf("job %q with.automation_ref %q must match uses ref %q", name, autoRef, ref))
 		}
@@ -368,6 +371,9 @@ func validatePRGateWorkflow(data []byte, org *config.OrgConfig) []string {
 			continue
 		}
 		foundJob = true
+		if job.Secrets.Kind != 0 {
+			errs = append(errs, fmt.Sprintf("job %q must not pass secrets to pr-gate.yaml", name))
+		}
 		if autoRef, _ := job.With["automation_ref"].(string); autoRef != ref {
 			errs = append(errs, fmt.Sprintf("job %q with.automation_ref %q must match uses ref %q", name, autoRef, ref))
 		}
