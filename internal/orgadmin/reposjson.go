@@ -332,7 +332,7 @@ func validateEnrolledOverride(raw *rawEnrolledRepoConfig, base EnrolledRepoConfi
 
 func validateSingleLine(s string) error {
 	for _, r := range s {
-		if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return errors.New("must be a single line without control characters")
 		}
 	}
@@ -347,14 +347,33 @@ func validateBranchesString(branches string) error {
 		return errors.New("must not be empty")
 	}
 	parts := strings.Split(branches, ",")
+	includes := 0
 	for _, raw := range parts {
 		p := strings.TrimSpace(raw)
 		if p == "" {
 			return errors.New("contains empty branch pattern")
 		}
-		if _, err := path.Match(p, "main"); err != nil {
-			return fmt.Errorf("invalid branch glob %q: %w", p, err)
+		if strings.IndexFunc(p, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("branch pattern %q must not contain whitespace", p)
 		}
+		pat, excluded := strings.CutPrefix(p, "!")
+		if excluded {
+			if pat == "" {
+				return fmt.Errorf("branch exclude pattern %q must not be empty", p)
+			}
+			if strings.HasPrefix(pat, "!") {
+				return fmt.Errorf("branch pattern %q must not start with double '!'", p)
+			}
+		}
+		if _, err := path.Match(pat, ""); err != nil {
+			return fmt.Errorf("invalid branch pattern %q: %w", p, err)
+		}
+		if !excluded {
+			includes++
+		}
+	}
+	if includes == 0 {
+		return errors.New("branch patterns must contain at least one include pattern")
 	}
 	return nil
 }

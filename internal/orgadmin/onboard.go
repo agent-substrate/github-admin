@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/agent-substrate/github-admin/internal/config"
@@ -35,7 +36,7 @@ type OnboardOptions struct {
 	Repo               string
 	CreateFromTemplate bool
 	Description        string
-	IncludePRGate      *bool // nil auto-detects .github/workflows/pr-gate.yaml
+	IncludePRGate      *bool // nil auto-detects and validates .github/workflows/pr-gate.yaml
 	DryRun             bool
 	WaitTimeout        time.Duration
 	Sleep              func(context.Context, time.Duration) error
@@ -61,6 +62,7 @@ func (r *OnboardResult) HasDrift() bool {
 
 // Onboard bootstraps a public repository with baseline settings, PVR, Actions policy, and rulesets,
 // then validates OWNERS and caller workflows for the target org.
+// On error, returns any partial findings recorded before the failure.
 func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult, error) {
 	if opts.Org == nil {
 		return nil, errors.New("org config is required")
@@ -83,10 +85,10 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 	repo, err := api.GetRepository(ctx, org.Owner, opts.Repo)
 	if err != nil {
 		if !rulesets.IsNotFound(err) {
-			return nil, fmt.Errorf("get repository %s: %w", scope, err)
+			return res, fmt.Errorf("get repository %s: %w", scope, err)
 		}
 		if !opts.CreateFromTemplate {
-			return nil, fmt.Errorf("repository %s does not exist (pass --create-from-template to create it from %s/%s)", scope, org.Owner, org.TemplateRepo)
+			return res, fmt.Errorf("repository %s does not exist (pass --create-from-template to create it from %s/%s)", scope, org.Owner, org.TemplateRepo)
 		}
 		if !apply {
 			prGateDesc := "auto (detected after creation)"
@@ -112,7 +114,7 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 
 		created, err := api.CreateRepoFromTemplate(ctx, org.Owner, org.TemplateRepo, org.Owner, opts.Repo, opts.Description)
 		if err != nil {
-			return nil, fmt.Errorf("create %s from template %s/%s: %w", scope, org.Owner, org.TemplateRepo, err)
+			return res, fmt.Errorf("create %s from template %s/%s: %w", scope, org.Owner, org.TemplateRepo, err)
 		}
 		res.Findings = append(res.Findings, Finding{
 			Scope:       scope,
@@ -123,20 +125,23 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 		})
 		repo, err = waitForTemplateRepo(ctx, api, org.Owner, created.Name, opts.WaitTimeout, opts.Sleep)
 		if err != nil {
-			return nil, fmt.Errorf("wait for %s template initialization: %w", scope, err)
+			return res, fmt.Errorf("wait for %s template initialization: %w", scope, err)
 		}
 	} else {
 		if opts.CreateFromTemplate {
-			return nil, fmt.Errorf("repository %s already exists", scope)
+			return res, fmt.Errorf("repository %s already exists", scope)
+		}
+		if err := checkRepoOwner(org, repo); err != nil {
+			return res, err
 		}
 		if repo.Private {
-			return nil, fmt.Errorf("repository %s is private (automation-runner supports active public repositories only)", scope)
+			return res, fmt.Errorf("repository %s is private (automation-runner supports active public repositories only)", scope)
 		}
 		if repo.Archived || repo.Disabled {
-			return nil, fmt.Errorf("repository %s is archived or disabled", scope)
+			return res, fmt.Errorf("repository %s is archived or disabled", scope)
 		}
 		if repo.Name != opts.Repo {
-			return nil, fmt.Errorf("repository casing mismatch: passed %q, canonical GitHub name is %q", opts.Repo, repo.Name)
+			return res, fmt.Errorf("repository casing mismatch: passed %q, canonical GitHub name is %q", opts.Repo, repo.Name)
 		}
 		res.Findings = append(res.Findings, Finding{
 			Scope:   scope,
@@ -151,35 +156,64 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 		defaultBranch = defaultBranchName
 	}
 
-	// Best-effort check whether repo is already enrolled in automation-runner/repos.json.
+	repoCfg := EnrolledRepoConfig{
+		Branches:      defaultBranch,
+		DefaultBranch: defaultBranch,
+		MergeMethod:   defaultMergeMethod,
+	}
 	if reposCfg, err := loadRemoteReposJSON(ctx, api, org); err == nil {
-		_, res.Enrolled = reposCfg.Enrolled[repo.Name]
+		if enrolledCfg, ok := reposCfg.Enrolled[repo.Name]; ok {
+			res.Enrolled = true
+			repoCfg = enrolledCfg
+		}
 	}
 
-	fSettings, err := checkAndFixRepoSettings(ctx, api, org.Owner, repo, defaultMergeMethod, apply)
+	fSettings, err := checkAndFixRepoSettings(ctx, api, org.Owner, repo, repoCfg.MergeMethod, apply)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Findings = append(res.Findings, fSettings)
 
 	fPVR, err := checkAndFixPVR(ctx, api, org.Owner, repo.Name, apply)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Findings = append(res.Findings, fPVR)
 
 	headSHA, err := api.GetBranchHeadSHA(ctx, org.Owner, repo.Name, defaultBranch)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %s default branch %q: %w", scope, defaultBranch, err)
+		return res, fmt.Errorf("resolve %s default branch %q: %w", scope, defaultBranch, err)
+	}
+	snap, err := loadRepoTreeSnapshot(ctx, api, org.Owner, repo.Name, headSHA)
+	if err != nil {
+		return res, err
 	}
 
 	var includePRGate bool
 	if opts.IncludePRGate != nil {
 		includePRGate = *opts.IncludePRGate
+		if includePRGate {
+			valid, wfFinding, err := detectAndValidatePRGateWorkflow(ctx, api, org, repo.Name, snap)
+			if err != nil {
+				return res, err
+			}
+			if wfFinding != nil {
+				res.Findings = append(res.Findings, *wfFinding)
+				includePRGate = false
+			} else if !valid {
+				res.Findings = append(res.Findings, Finding{
+					Scope:   scope,
+					Check:   "workflow:pr-gate",
+					Status:  StatusDrift,
+					Message: "--include-pr-gate=true requested but .github/workflows/pr-gate.yaml is missing (not adding to pull_request_target policy)",
+				})
+				includePRGate = false
+			}
+		}
 	} else {
-		detected, wfFinding, err := detectPRGateWorkflow(ctx, api, org.Owner, repo.Name, headSHA)
+		detected, wfFinding, err := detectAndValidatePRGateWorkflow(ctx, api, org, repo.Name, snap)
 		if err != nil {
-			return nil, err
+			return res, err
 		}
 		if wfFinding != nil {
 			res.Findings = append(res.Findings, *wfFinding)
@@ -189,31 +223,31 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 
 	fPolicies, err := checkAndFixActionsPolicies(ctx, api, org.Owner, repo.Name, includePRGate, apply)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Findings = append(res.Findings, fPolicies...)
 
 	fClassic, err := checkClassicBranchProtection(ctx, api, org.Owner, repo.Name, defaultBranch)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Findings = append(res.Findings, fClassic)
 
-	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repo.Name, defaultBranch, defaultMergeMethod, apply)
+	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repo.Name, defaultBranch, repoCfg, apply)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Findings = append(res.Findings, fRulesets...)
 
-	fOwners, err := checkOwnersTree(ctx, api, org.Owner, repo.Name, headSHA)
+	fOwners, err := checkOwnersTree(ctx, api, org.Owner, repo.Name, snap)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Findings = append(res.Findings, fOwners)
 
-	fWorkflows, err := checkCallerWorkflows(ctx, api, org, repo.Name, headSHA)
+	fWorkflows, err := checkCallerWorkflows(ctx, api, org, repo.Name, snap)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Findings = append(res.Findings, fWorkflows...)
 
@@ -230,9 +264,17 @@ func waitForTemplateRepo(ctx context.Context, api API, owner, repo string, timeo
 	deadline := time.Now().Add(timeout)
 	for {
 		r, err := api.GetRepository(ctx, owner, repo)
+		if err != nil && !rulesets.IsNotFound(err) {
+			return nil, err
+		}
 		if err == nil && r.DefaultBranch != "" {
-			if _, shaErr := api.GetBranchHeadSHA(ctx, owner, repo, r.DefaultBranch); shaErr == nil {
+			_, shaErr := api.GetBranchHeadSHA(ctx, owner, repo, r.DefaultBranch)
+			if shaErr == nil {
 				return r, nil
+			}
+			// Template population returns 404/409 until initial commit is written; fail fast on auth/other errors.
+			if !rulesets.IsNotFound(shaErr) && !rulesets.IsStatus(shaErr, http.StatusConflict) {
+				return nil, shaErr
 			}
 		}
 		if time.Now().After(deadline) {

@@ -26,18 +26,24 @@ import (
 	"strings"
 )
 
+// RepositoryOwner identifies the owning organization or user of a GitHub repository
+type RepositoryOwner struct {
+	Login string `json:"login"`
+}
+
 // Repository holds GitHub repository metadata and merge settings
 type Repository struct {
-	ID                  int64  `json:"id"`
-	Name                string `json:"name"`
-	Private             bool   `json:"private"`
-	Archived            bool   `json:"archived"`
-	Disabled            bool   `json:"disabled"`
-	DefaultBranch       string `json:"default_branch"`
-	AllowSquashMerge    *bool  `json:"allow_squash_merge"`
-	AllowMergeCommit    *bool  `json:"allow_merge_commit"`
-	AllowRebaseMerge    *bool  `json:"allow_rebase_merge"`
-	DeleteBranchOnMerge *bool  `json:"delete_branch_on_merge"`
+	ID                  int64           `json:"id"`
+	Name                string          `json:"name"`
+	Owner               RepositoryOwner `json:"owner"`
+	Private             bool            `json:"private"`
+	Archived            bool            `json:"archived"`
+	Disabled            bool            `json:"disabled"`
+	DefaultBranch       string          `json:"default_branch"`
+	AllowSquashMerge    *bool           `json:"allow_squash_merge"`
+	AllowMergeCommit    *bool           `json:"allow_merge_commit"`
+	AllowRebaseMerge    *bool           `json:"allow_rebase_merge"`
+	DeleteBranchOnMerge *bool           `json:"delete_branch_on_merge"`
 }
 
 // RepositorySettingsPatch updates repository merge and branch auto-delete settings
@@ -106,6 +112,7 @@ type ActionsPolicy struct {
 	ID          int64                   `json:"id,omitempty"`
 	Name        string                  `json:"name"`
 	Target      string                  `json:"target"`
+	SourceType  string                  `json:"source_type,omitempty"`
 	Enforcement string                  `json:"enforcement"`
 	Conditions  ActionsPolicyConditions `json:"conditions"`
 	Rules       []Rule                  `json:"rules"`
@@ -264,6 +271,19 @@ func (c *Client) GetBranchHeadSHA(ctx context.Context, owner, repo, branch strin
 // ListTree returns the recursive git tree at sha and whether GitHub truncated the response
 func (c *Client) ListTree(ctx context.Context, owner, repo, sha string) ([]TreeEntry, bool, error) {
 	u := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s?recursive=1", c.baseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
+	var resp struct {
+		Tree      []TreeEntry `json:"tree"`
+		Truncated bool        `json:"truncated"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, u, nil, &resp); err != nil {
+		return nil, false, err
+	}
+	return resp.Tree, resp.Truncated, nil
+}
+
+// ListTreeNonRecursive returns direct entries for one git tree SHA
+func (c *Client) ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]TreeEntry, bool, error) {
+	u := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s", c.baseURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(treeSHA))
 	var resp struct {
 		Tree      []TreeEntry `json:"tree"`
 		Truncated bool        `json:"truncated"`

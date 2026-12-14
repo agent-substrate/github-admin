@@ -285,6 +285,7 @@ func runOnboard(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	description := fs.String("description", "", "repository description when creating from template")
 	includePRGateStr := fs.String("include-pr-gate", "auto", "include .github/workflows/pr-gate.yaml in Actions policy: auto, true, or false")
 	dryRun := fs.Bool("dry-run", true, "print planned onboarding actions without mutating GitHub")
+	failOnDrift := fs.Bool("fail-on-drift", false, "exit with status 2 when drift remains")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -332,11 +333,13 @@ func runOnboard(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		IncludePRGate:      includePRGate,
 		DryRun:             *dryRun,
 	})
+	if res != nil && len(res.Findings) > 0 {
+		printFindings(stdout, res.Findings)
+	}
 	if err != nil {
 		return err
 	}
 
-	printFindings(stdout, res.Findings)
 	if *dryRun {
 		fmt.Fprintln(stdout, "Dry-run mode: no changes applied. Re-run with --dry-run=false to apply.")
 	}
@@ -345,6 +348,9 @@ func runOnboard(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		fmt.Fprintf(stdout, "  1. Add %q: {} under \"enrolled\" in %s/%s repos.json and merge.\n", *repo, orgCfg.Owner, orgCfg.RunnerRepo)
 		fmt.Fprintf(stdout, "  2. Sync org secrets and verify:\n")
 		fmt.Fprintf(stdout, "     go run ./cmd/github-admin audit --org-config %s --fix --dry-run=false\n", *orgConfigPath)
+	}
+	if *failOnDrift && res.HasDrift() {
+		return errDriftDetected
 	}
 	return nil
 }
@@ -389,11 +395,13 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		Fix:           *fix,
 		DryRun:        *dryRun,
 	})
+	if res != nil && len(res.Findings) > 0 {
+		printFindings(stdout, res.Findings)
+	}
 	if err != nil {
 		return err
 	}
 
-	printFindings(stdout, res.Findings)
 	okCount, fixedCount, driftCount, autoFixCount := countFindings(res.Findings)
 	fmt.Fprintf(stdout, "\nAudit summary for %s (%d enrolled repo(s)): %d ok, %d fixed, %d drift (%d auto-fixable).\n",
 		orgCfg.Owner, len(res.Enrolled), okCount, fixedCount, driftCount, autoFixCount)

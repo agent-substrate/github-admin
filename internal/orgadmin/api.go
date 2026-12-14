@@ -55,6 +55,7 @@ type API interface {
 	ListPublicOrgRepos(ctx context.Context, org string) ([]rulesets.Repository, error)
 	GetBranchHeadSHA(ctx context.Context, owner, repo, branch string) (string, error)
 	ListTree(ctx context.Context, owner, repo, sha string) ([]rulesets.TreeEntry, bool, error)
+	ListTreeNonRecursive(ctx context.Context, owner, repo, treeSHA string) ([]rulesets.TreeEntry, bool, error)
 	GetContent(ctx context.Context, owner, repo, ref, filePath string) (*rulesets.ContentFile, error)
 	GetPrivateVulnerabilityReporting(ctx context.Context, owner, repo string) (bool, error)
 	EnablePrivateVulnerabilityReporting(ctx context.Context, owner, repo string) error
@@ -130,9 +131,9 @@ func actionsPoliciesEqual(cur, want rulesets.ActionsPolicy) (bool, error) {
 	return stringSetsEqual(curParams.AllowedEvents, wantParams.AllowedEvents), nil
 }
 
-func policyAllowsEvent(p rulesets.ActionsPolicy, event string) bool {
+func policyAllowsEvent(p rulesets.ActionsPolicy, event string) (bool, error) {
 	if p.Enforcement != "active" {
-		return false
+		return false, nil
 	}
 	for _, r := range p.Rules {
 		if r.Type != "restrict_action_events" {
@@ -140,13 +141,13 @@ func policyAllowsEvent(p rulesets.ActionsPolicy, event string) bool {
 		}
 		var params rulesets.RestrictActionEventsParameters
 		if err := json.Unmarshal(r.Parameters, &params); err != nil {
-			continue
+			return false, fmt.Errorf("unreadable restrict_action_events parameters: %w", err)
 		}
 		if slices.Contains(params.AllowedEvents, event) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func stringSetsEqual(a, b []string) bool {
@@ -162,10 +163,6 @@ func stringSetsEqual(a, b []string) bool {
 
 func boolPtr(v bool) *bool {
 	return &v
-}
-
-func boolVal(p *bool) bool {
-	return p != nil && *p
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

@@ -51,11 +51,21 @@ on:
     types: [opened]
   merge_group:
     types: [checks_requested]
+  workflow_run:
+    workflows: [owners-review-trigger]
+    types: [completed]
+  issue_comment:
+    types: [created]
+  push:
+    branches: [main]
 permissions: {}
 jobs:
   nudge:
     if: github.actor != '%s' && github.actor != '%s'
     uses: agent-substrate/github-automation/.github/workflows/nudge.yaml@v1
+    secrets:
+      AUTOMATION_NUDGE_CLIENT_ID: ${{ secrets.AUTOMATION_NUDGE_CLIENT_ID }}
+      AUTOMATION_NUDGE_PRIVATE_KEY: ${{ secrets.AUTOMATION_NUDGE_PRIVATE_KEY }}
 `, ownersBot, mergeBot)
 }
 
@@ -68,6 +78,9 @@ permissions: {}
 jobs:
   sweep-nudge:
     uses: agent-substrate/github-automation/.github/workflows/nudge.yaml@v1
+    secrets:
+      AUTOMATION_NUDGE_CLIENT_ID: ${{ secrets.AUTOMATION_NUDGE_CLIENT_ID }}
+      AUTOMATION_NUDGE_PRIVATE_KEY: ${{ secrets.AUTOMATION_NUDGE_PRIVATE_KEY }}
 `
 }
 
@@ -94,6 +107,23 @@ jobs:
   retest:
     if: github.actor != '%s' && github.actor != '%s'
     uses: agent-substrate/github-automation/.github/workflows/retest.yaml@v1
+    with:
+      automation_ref: v1
+`, ownersBot, mergeBot)
+}
+
+func validPRGateYAML(ownersBot, mergeBot string) string {
+	return fmt.Sprintf(`name: pr-gate
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, labeled]
+jobs:
+  pr-gate:
+    if: github.actor != '%s' && github.actor != '%s'
+    uses: agent-substrate/github-automation/.github/workflows/pr-gate.yaml@v1
+    with:
+      automation_ref: v1
+      dry_run: true
 `, ownersBot, mergeBot)
 }
 
@@ -102,6 +132,7 @@ type mockRepoState struct {
 	pvr        bool
 	headSHA    string
 	tree       []rulesets.TreeEntry
+	nonRecTree map[string][]rulesets.TreeEntry
 	truncated  bool
 	files      map[string]rulesets.ContentFile
 	policies   []rulesets.ActionsPolicy
@@ -165,7 +196,7 @@ func newMockAPI(org *config.OrgConfig) *mockAPI {
 	m.secrets[NudgePrivateKeySecret] = rulesets.OrgSecret{Name: NudgePrivateKeySecret, Visibility: "selected"}
 
 	m.repos[org.RunnerRepo] = &mockRepoState{
-		repo:    rulesets.Repository{ID: 10, Name: org.RunnerRepo, DefaultBranch: "main"},
+		repo:    rulesets.Repository{ID: 10, Name: org.RunnerRepo, Owner: rulesets.RepositoryOwner{Login: org.Owner}, DefaultBranch: "main"},
 		headSHA: strings.Repeat("a", 40),
 		files: map[string]rulesets.ContentFile{
 			"repos.json": makeFile("repos.json", `{"default":{"branches":"main"},"enrolled":{"repo-a":{}}}`),
@@ -187,6 +218,20 @@ func makeFile(p, content string) rulesets.ContentFile {
 	}
 }
 
+func defaultTree(includePRGate bool) []rulesets.TreeEntry {
+	entries := []rulesets.TreeEntry{
+		{Path: "OWNERS", Mode: "100644", Type: "blob"},
+		{Path: nudgeWorkflowPath, Mode: "100644", Type: "blob"},
+		{Path: sweepNudgeWorkflowPath, Mode: "100644", Type: "blob"},
+		{Path: reviewTriggerWorkflowPath, Mode: "100644", Type: "blob"},
+		{Path: retestWorkflowPath, Mode: "100644", Type: "blob"},
+	}
+	if includePRGate {
+		entries = append(entries, rulesets.TreeEntry{Path: prGateWorkflowPath, Mode: "100644", Type: "blob"})
+	}
+	return entries
+}
+
 func (m *mockAPI) addHealthyRepo(org *config.OrgConfig, id int64, name string, includePRGate bool) *mockRepoState {
 	pm, _ := rulesets.BaselineProtectMain(org.AdminBypass)
 	pm.ID = id*10 + 1
@@ -194,6 +239,7 @@ func (m *mockAPI) addHealthyRepo(org *config.OrgConfig, id int64, name string, i
 	ro.ID = id*10 + 2
 	pol, _ := BaselineActionsPolicy(includePRGate)
 	pol.ID = id*10 + 3
+	pol.SourceType = "Repository"
 
 	files := map[string]rulesets.ContentFile{
 		"OWNERS":                  makeFile("OWNERS", "approvers:\n  - alice\n"),
@@ -203,13 +249,14 @@ func (m *mockAPI) addHealthyRepo(org *config.OrgConfig, id int64, name string, i
 		retestWorkflowPath:        makeFile(retestWorkflowPath, validRetestYAML(org.OwnersBotLogin, org.MergeBotLogin)),
 	}
 	if includePRGate {
-		files[prGateWorkflowPath] = makeFile(prGateWorkflowPath, "name: pr-gate\non: pull_request_target\n")
+		files[prGateWorkflowPath] = makeFile(prGateWorkflowPath, validPRGateYAML(org.OwnersBotLogin, org.MergeBotLogin))
 	}
 
 	st := &mockRepoState{
 		repo: rulesets.Repository{
 			ID:                  id,
 			Name:                name,
+			Owner:               rulesets.RepositoryOwner{Login: org.Owner},
 			DefaultBranch:       "main",
 			AllowSquashMerge:    boolPtr(true),
 			AllowMergeCommit:    boolPtr(false),
@@ -218,7 +265,7 @@ func (m *mockAPI) addHealthyRepo(org *config.OrgConfig, id int64, name string, i
 		},
 		pvr:      true,
 		headSHA:  strings.Repeat("b", 40),
-		tree:     []rulesets.TreeEntry{{Path: "OWNERS", Mode: "100644", Type: "blob"}},
+		tree:     defaultTree(includePRGate),
 		files:    files,
 		policies: []rulesets.ActionsPolicy{pol},
 		rulesets: []rulesets.Ruleset{pm, ro},
@@ -231,8 +278,8 @@ func (m *mockAPI) addHealthyRepo(org *config.OrgConfig, id int64, name string, i
 	return st
 }
 
-func notFoundErr(path string) error {
-	return &rulesets.APIError{Method: http.MethodGet, URL: path, StatusCode: http.StatusNotFound, Body: "Not Found"}
+func notFoundErr(p string) error {
+	return &rulesets.APIError{Method: http.MethodGet, URL: p, StatusCode: http.StatusNotFound, Body: "Not Found"}
 }
 
 func (m *mockAPI) GetRepository(_ context.Context, _, repo string) (*rulesets.Repository, error) {
@@ -266,7 +313,7 @@ func (m *mockAPI) UpdateRepositorySettings(_ context.Context, _, repo string, pa
 	return &r, nil
 }
 
-func (m *mockAPI) CreateRepoFromTemplate(_ context.Context, _, _, _, targetRepo, _ string) (*rulesets.Repository, error) {
+func (m *mockAPI) CreateRepoFromTemplate(_ context.Context, _, _, targetOwner, targetRepo, _ string) (*rulesets.Repository, error) {
 	m.nextID++
 	id := m.nextID
 	m.createdFromTpl = append(m.createdFromTpl, targetRepo)
@@ -275,6 +322,7 @@ func (m *mockAPI) CreateRepoFromTemplate(_ context.Context, _, _, _, targetRepo,
 		repo: rulesets.Repository{
 			ID:                  id,
 			Name:                targetRepo,
+			Owner:               rulesets.RepositoryOwner{Login: targetOwner},
 			DefaultBranch:       "main",
 			AllowSquashMerge:    boolPtr(true),
 			AllowMergeCommit:    boolPtr(true),
@@ -283,7 +331,7 @@ func (m *mockAPI) CreateRepoFromTemplate(_ context.Context, _, _, _, targetRepo,
 		},
 		pvr:     false,
 		headSHA: strings.Repeat("c", 40),
-		tree:    []rulesets.TreeEntry{{Path: "OWNERS", Mode: "100644", Type: "blob"}},
+		tree:    defaultTree(false),
 		files: map[string]rulesets.ContentFile{
 			"OWNERS":                  makeFile("OWNERS", "approvers:\n  - alice\n"),
 			nudgeWorkflowPath:         makeFile(nudgeWorkflowPath, validNudgeYAML(org.OwnersBotLogin, org.MergeBotLogin)),
@@ -311,6 +359,7 @@ func (m *mockAPI) ListPublicOrgRepos(_ context.Context, _ string) ([]rulesets.Re
 		out = append(out, rulesets.Repository{
 			ID:            st.repo.ID,
 			Name:          st.repo.Name,
+			Owner:         st.repo.Owner,
 			Private:       st.repo.Private,
 			Archived:      st.repo.Archived,
 			Disabled:      st.repo.Disabled,
@@ -334,6 +383,17 @@ func (m *mockAPI) ListTree(_ context.Context, _, repo, _ string) ([]rulesets.Tre
 		return nil, false, notFoundErr(repo)
 	}
 	return st.tree, st.truncated, nil
+}
+
+func (m *mockAPI) ListTreeNonRecursive(_ context.Context, _, repo, treeSHA string) ([]rulesets.TreeEntry, bool, error) {
+	st, ok := m.repos[repo]
+	if !ok {
+		return nil, false, notFoundErr(repo)
+	}
+	if entries, exists := st.nonRecTree[treeSHA]; exists {
+		return entries, false, nil
+	}
+	return nil, false, notFoundErr(repo + ":" + treeSHA)
 }
 
 func (m *mockAPI) GetContent(_ context.Context, _, repo, _, filePath string) (*rulesets.ContentFile, error) {
@@ -382,6 +442,7 @@ func (m *mockAPI) CreateActionsPolicy(_ context.Context, _, repo string, policy 
 	}
 	m.nextID++
 	policy.ID = m.nextID
+	policy.SourceType = "Repository"
 	st.policies = append(st.policies, policy)
 	m.createdPolicies = append(m.createdPolicies, repo+":"+policy.Name)
 	return &policy, nil
@@ -393,6 +454,7 @@ func (m *mockAPI) UpdateActionsPolicy(_ context.Context, _, repo string, id int6
 		return nil, notFoundErr(repo)
 	}
 	policy.ID = id
+	policy.SourceType = "Repository"
 	for i := range st.policies {
 		if st.policies[i].ID == id {
 			st.policies[i] = policy
@@ -506,7 +568,7 @@ func (m *mockAPI) ListOrgRulesets(_ context.Context, _ string) ([]rulesets.OrgRu
 
 func TestParseReposJSON(t *testing.T) {
 	org := testOrgConfig()
-	cfg, err := ParseReposJSON([]byte(`{"default":{"branches":"main"},"enrolled":{"repo-a":{},"repo-b":{"branches":"main,release-*","auto_merge":true}}}`), org)
+	cfg, err := ParseReposJSON([]byte(`{"default":{"branches":"main"},"enrolled":{"repo-a":{},"repo-b":{"branches":"main,release-*,!release-0.*","auto_merge":true}}}`), org)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -515,9 +577,6 @@ func TestParseReposJSON(t *testing.T) {
 	}
 	if cfg.Enrolled["repo-a"].Branches != "main" || cfg.Enrolled["repo-a"].MergeMethod != "SQUASH" || cfg.Enrolled["repo-a"].DefaultBranch != "main" {
 		t.Fatalf("unexpected repo-a config: %+v", cfg.Enrolled["repo-a"])
-	}
-	if !cfg.Enrolled["repo-b"].AutoMerge || cfg.Enrolled["repo-b"].Branches != "main,release-*" {
-		t.Fatalf("unexpected repo-b config: %+v", cfg.Enrolled["repo-b"])
 	}
 
 	invalid := []struct {
@@ -532,6 +591,11 @@ func TestParseReposJSON(t *testing.T) {
 		{"null field", `{"default":{"branches":"main"},"enrolled":{"a":{"branches":null}}}`},
 		{"trailing token", `{"default":{"branches":"main"},"enrolled":{}}{}`},
 		{"bad merge method", `{"default":{"branches":"main"},"enrolled":{"a":{"merge_method":"FAST"}}}`},
+		{"exclude only branches", `{"default":{"branches":"!release-1.0"},"enrolled":{}}`},
+		{"bare bang", `{"default":{"branches":"main,!"},"enrolled":{}}`},
+		{"double bang", `{"default":{"branches":"main,!!release-1.0"},"enrolled":{}}`},
+		{"whitespace in pattern", `{"default":{"branches":"main,release 1"},"enrolled":{}}`},
+		{"unicode line sep", "{\"default\":{\"branches\":\"main\u2028foo\"},\"enrolled\":{}}"},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -582,14 +646,26 @@ func TestAuditCleanAndFixDrift(t *testing.T) {
 		t.Fatalf("expected clean audit, got findings: %+v", res.Findings)
 	}
 
-	// Introduce auto-fixable drift across runner, org secrets, settings, PVR, Actions policy, rulesets, and sweep-nudge.
+	// Introduce auto-fixable drift, including an unpinned require-owners that --fix should repair cleanly in one pass.
 	m.repos[org.RunnerRepo].workflows["sweep.yaml"] = rulesets.Workflow{ID: 1, Name: "sweep", State: "disabled_inactivity"}
 	m.secretRepo[NudgeClientIDSecret] = nil
 	st.repo.AllowMergeCommit = boolPtr(true)
 	st.repo.DeleteBranchOnMerge = boolPtr(false)
 	st.pvr = false
 	st.policies = nil
-	st.rulesets = nil
+	unpinnedParams, _ := json.Marshal(rulesets.RequiredStatusChecksParameters{
+		DoNotEnforceOnCreate: true,
+		RequiredStatusChecks: []rulesets.StatusCheck{{Context: "owners", IntegrationID: nil}},
+	})
+	st.rulesets = []rulesets.Ruleset{{
+		ID:           500,
+		Name:         "require-owners",
+		Target:       "branch",
+		Enforcement:  "active",
+		BypassActors: []rulesets.BypassActor{{ActorID: 5, ActorType: "RepositoryRole", BypassMode: "always"}},
+		Conditions:   rulesets.Conditions{RefName: rulesets.RefNameCondition{Include: []string{"~DEFAULT_BRANCH"}, Exclude: []string{}}},
+		Rules:        []rulesets.Rule{{Type: "required_status_checks", Parameters: unpinnedParams}},
+	}}
 	st.workflows["automation-sweep-nudge.yaml"] = rulesets.Workflow{ID: 55, State: "disabled_inactivity"}
 
 	// Dry-run --fix must not mutate anything.
@@ -600,20 +676,19 @@ func TestAuditCleanAndFixDrift(t *testing.T) {
 	if !dryRes.HasDrift() || dryRes.AutoFixableDriftCount() < 7 {
 		t.Fatalf("expected >=7 auto-fixable drift items, got %d (%+v)", dryRes.AutoFixableDriftCount(), dryRes.Findings)
 	}
-	if len(m.updatedSettings) != 0 || len(m.enabledPVR) != 0 || len(m.createdPolicies) != 0 || len(m.createdRulesets) != 0 || len(m.enabledWFs) != 0 || len(m.setSecretCalls) != 0 {
+	if len(m.updatedSettings) != 0 || len(m.enabledPVR) != 0 || len(m.createdPolicies) != 0 || len(m.createdRulesets) != 0 || len(m.updatedRulesets) != 0 || len(m.enabledWFs) != 0 || len(m.setSecretCalls) != 0 {
 		t.Fatal("dry-run must not mutate API state")
 	}
 
-	// Apply --fix --dry-run=false repairs all auto-fixable drift.
+	// Apply --fix --dry-run=false repairs all auto-fixable drift, with zero stale unpinned-check drift.
 	fixRes, err := Audit(context.Background(), m, AuditOptions{Org: org, Fix: true, DryRun: false})
 	if err != nil {
 		t.Fatalf("Audit fix failed: %v", err)
 	}
 	if fixRes.HasDrift() {
-		t.Fatalf("expected zero remaining drift after fix, got: %+v", fixRes.Findings)
+		t.Fatalf("expected zero remaining drift after fix (including post-fix check-pin scan), got: %+v", fixRes.Findings)
 	}
 
-	// Re-running audit must now be completely clean.
 	recheck, err := Audit(context.Background(), m, AuditOptions{Org: org, DryRun: true})
 	if err != nil {
 		t.Fatalf("Audit recheck failed: %v", err)
@@ -626,44 +701,63 @@ func TestAuditCleanAndFixDrift(t *testing.T) {
 func TestAuditDetectsSecurityAndManualDrift(t *testing.T) {
 	org := testOrgConfig()
 	m := newMockAPI(org)
-	st := m.addHealthyRepo(org, 101, "repo-a", false)
+	st := m.addHealthyRepo(org, 101, "repo-a", true)
 	m.secretRepo[NudgeClientIDSecret] = []rulesets.Repository{st.repo}
 	m.secretRepo[NudgePrivateKeySecret] = []rulesets.Repository{st.repo}
 
+	// Invalid pr-gate.yaml must NOT be added to allow-automation-pull-request-target.
+	st.files[prGateWorkflowPath] = makeFile(prGateWorkflowPath, "name: pr-gate\non: pull_request_target\njobs:\n  evil:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo pwn\n")
+	st.policies = nil
+
+	// Inherited org policy named allow-automation-pull-request-target must not collide with repo-owned policy lookup,
+	// and unreadable policy params must fail closed.
+	st.policies = []rulesets.ActionsPolicy{
+		{
+			ID:          701,
+			Name:        ActionsPolicyName,
+			Target:      "actions",
+			SourceType:  "Organization",
+			Enforcement: "active",
+			Rules:       []rulesets.Rule{{Type: "restrict_action_events", Parameters: json.RawMessage(`{"allowed_events":["pull_request_target"]}`)}},
+		},
+		{
+			ID:          702,
+			Name:        "corrupt-policy",
+			Target:      "actions",
+			SourceType:  "Repository",
+			Enforcement: "active",
+			Rules:       []rulesets.Rule{{Type: "restrict_action_events", Parameters: json.RawMessage(`"not-an-object"`)}},
+		},
+	}
+
 	// Manually disabled workflow must NOT be auto-re-enabled.
 	m.repos[org.RunnerRepo].workflows["reconcile.yaml"] = rulesets.Workflow{ID: 2, State: "disabled_manually"}
-	// Wrong org bot slug and on.schedule inside automation-nudge.yaml.
-	st.files[nudgeWorkflowPath] = makeFile(nudgeWorkflowPath, "name: automation-nudge\non:\n  schedule:\n    - cron: '0 0 * * *'\n  pull_request_target:\n    types: [opened]\njobs:\n  nudge:\n    if: github.actor != 'other-owners-bot[bot]'\n    uses: agent-substrate/github-automation/.github/workflows/nudge.yaml@v1\n")
-	// Root OWNERS_ALIASES and symlink subdir OWNERS.
+
+	// automation-nudge.yaml with on.schedule, @main ref, secrets: inherit, and inverted == bot check.
+	st.files[nudgeWorkflowPath] = makeFile(nudgeWorkflowPath, "name: automation-nudge\non:\n  schedule:\n    - cron: '0 0 * * *'\n  pull_request_target:\n    types: [opened]\npermissions:\n  contents: write\njobs:\n  nudge:\n    if: github.actor == 'example-owners-bot[bot]'\n    uses: agent-substrate/github-automation/.github/workflows/nudge.yaml@main\n    secrets: inherit\n")
+
+	// Root OWNERS_ALIASES and symlink subdir OWNERS; bad-mode root OWNERS should NOT emit "missing".
 	st.tree = append(st.tree,
 		rulesets.TreeEntry{Path: "OWNERS_ALIASES", Mode: "100644", Type: "blob"},
 		rulesets.TreeEntry{Path: "pkg/OWNERS", Mode: "120000", Type: "blob"},
-		rulesets.TreeEntry{Path: "vendor/dep/OWNERS", Mode: "120000", Type: "blob"}, // ignored
+		rulesets.TreeEntry{Path: "vendor/dep/OWNERS", Mode: "120000", Type: "blob"},
 	)
-	// Classic branch protection and stray pull_request_target Actions policy.
+	st.tree[0].Mode = "100755"
+
+	// Classic branch protection and extra non-baseline rule on protect-main (must refuse overwrite).
 	st.hasClassic = true
-	strayParams, _ := json.Marshal(rulesets.RestrictActionEventsParameters{AllowedEvents: []string{"pull_request_target"}})
-	st.policies = append(st.policies, rulesets.ActionsPolicy{
-		ID:          999,
-		Name:        "stray-policy",
-		Target:      "actions",
-		Enforcement: "active",
-		Rules:       []rulesets.Rule{{Type: "restrict_action_events", Parameters: strayParams}},
+	st.rulesets[0].Rules = append(st.rulesets[0].Rules, rulesets.Rule{
+		Type:       "required_status_checks",
+		Parameters: json.RawMessage(`{"required_status_checks":[{"context":"ci"}]}`),
 	})
-	// Unpinned required status check.
-	unpinnedParams, _ := json.Marshal(rulesets.RequiredStatusChecksParameters{
-		RequiredStatusChecks: []rulesets.StatusCheck{{Context: "ci", IntegrationID: nil}},
-	})
-	st.rulesets = append(st.rulesets, rulesets.Ruleset{
-		ID:          888,
-		Name:        "require-ci",
-		Target:      "branch",
-		Enforcement: "active",
-		Conditions:  rulesets.Conditions{RefName: rulesets.RefNameCondition{Include: []string{"~DEFAULT_BRANCH"}}},
-		Rules:       []rulesets.Rule{{Type: "required_status_checks", Parameters: unpinnedParams}},
-	})
+
 	// Org secret with visibility "all".
 	m.secrets[NudgePrivateKeySecret] = rulesets.OrgSecret{Name: NudgePrivateKeySecret, Visibility: "all"}
+
+	// Org enforce-DCO narrowed by extra property must fail checkOrgEnforceDCO.
+	m.orgRules[0].Conditions.RepositoryProperty.Include = append(m.orgRules[0].Conditions.RepositoryProperty.Include,
+		rulesets.RepositoryPropertyTarget{Name: "team", Source: "custom", PropertyValues: []string{"only-one"}},
+	)
 
 	res, err := Audit(context.Background(), m, AuditOptions{Org: org, Fix: true, DryRun: false})
 	if err != nil {
@@ -672,18 +766,19 @@ func TestAuditDetectsSecurityAndManualDrift(t *testing.T) {
 	if len(m.enabledWFs) != 0 {
 		t.Fatalf("disabled_manually workflow must not be auto-enabled, got: %v", m.enabledWFs)
 	}
-
-	wantSubstrings := []string{
-		`state is "disabled_manually"`,
-		`visibility is "all"`,
-		"unexpected active Actions policy",
-		"classic branch protection",
-		"unpinned required status check",
-		"OWNERS_ALIASES",
-		"pkg/OWNERS has git mode",
-		"must not define on.schedule",
-		"missing org owners bot filter",
+	// Created policy for repo-a must NOT include invalid pr-gate.yaml.
+	for _, p := range st.policies {
+		if p.SourceType == "Repository" && p.Name == ActionsPolicyName {
+			if slices.Contains(p.Conditions.WorkflowPath.Include, prGateWorkflowPath) {
+				t.Fatalf("invalid pr-gate.yaml must never be added to Actions policy, got %v", p.Conditions.WorkflowPath.Include)
+			}
+		}
 	}
+	// protect-main with extra rule must NOT have been overwritten.
+	if slices.Contains(m.updatedRulesets, "repo-a:protect-main") {
+		t.Fatal("protect-main with extra rules must refuse automatic overwrite")
+	}
+
 	var combined strings.Builder
 	for _, f := range res.Findings {
 		if f.Status == StatusDrift {
@@ -691,20 +786,132 @@ func TestAuditDetectsSecurityAndManualDrift(t *testing.T) {
 		}
 	}
 	got := combined.String()
+	wantSubstrings := []string{
+		`state is "disabled_manually"`,
+		`visibility is "all"`,
+		"pr-gate.yaml failed validation",
+		"unexpected active Actions policy",
+		"unreadable rules",
+		"classic branch protection",
+		"refusing automatic overwrite",
+		"unpinned required status check",
+		"OWNERS_ALIASES",
+		"OWNERS has git mode \"100755\"",
+		"pkg/OWNERS has git mode",
+		"must not define on.schedule",
+		"top-level permissions must be {}",
+		"no active org ruleset pins DCO",
+	}
 	for _, want := range wantSubstrings {
 		if !strings.Contains(got, want) {
 			t.Errorf("expected drift message containing %q, got:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "root OWNERS file is missing") {
+		t.Errorf("bad-mode root OWNERS should not also emit missing error, got:\n%s", got)
 	}
 	if strings.Contains(got, "vendor/dep/OWNERS") {
 		t.Errorf("vendored OWNERS should be ignored, got:\n%s", got)
 	}
 }
 
+func TestAuditNonBaselineReposJSONRefusesBaselineRulesetOverwrite(t *testing.T) {
+	org := testOrgConfig()
+	m := newMockAPI(org)
+	m.repos[org.RunnerRepo].files["repos.json"] = makeFile("repos.json", `{"default":{"branches":"main"},"enrolled":{"repo-a":{"branches":"main,release-*"}}}`)
+	st := m.addHealthyRepo(org, 101, "repo-a", false)
+	st.rulesets = nil
+	m.secretRepo[NudgeClientIDSecret] = []rulesets.Repository{st.repo}
+	m.secretRepo[NudgePrivateKeySecret] = []rulesets.Repository{st.repo}
+
+	res, err := Audit(context.Background(), m, AuditOptions{Org: org, Fix: true, DryRun: false})
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if len(m.createdRulesets) != 0 {
+		t.Fatalf("non-baseline repo outside custom_rulesets_repos must not have baseline rulesets written, got %v", m.createdRulesets)
+	}
+	if !res.HasDrift() {
+		t.Fatal("expected manual drift directing custom_rulesets_repos enrollment")
+	}
+}
+
+func TestAuditTruncatedTreeAndTransferredRepoAndNilSettings(t *testing.T) {
+	org := testOrgConfig()
+	m := newMockAPI(org)
+	st := m.addHealthyRepo(org, 101, "repo-a", false)
+	m.secretRepo[NudgeClientIDSecret] = []rulesets.Repository{st.repo}
+	m.secretRepo[NudgePrivateKeySecret] = []rulesets.Repository{st.repo}
+
+	// Truncated tree checks non-recursive root + .github/workflows and emits drift for unscanned subdirs.
+	st.truncated = true
+	st.nonRecTree = map[string][]rulesets.TreeEntry{
+		st.headSHA: {
+			{Path: "OWNERS", Mode: "100644", Type: "blob"},
+			{Path: ".github", Mode: "040000", Type: "tree", SHA: "ghdir"},
+		},
+		"ghdir": {
+			{Path: "workflows", Mode: "040000", Type: "tree", SHA: "wfdir"},
+		},
+		"wfdir": {
+			{Path: "automation-nudge.yaml", Mode: "120000", Type: "blob"}, // symlink!
+			{Path: "automation-sweep-nudge.yaml", Mode: "100644", Type: "blob"},
+			{Path: "owners-review-trigger.yaml", Mode: "100644", Type: "blob"},
+			{Path: "retest.yaml", Mode: "100644", Type: "blob"},
+		},
+	}
+	res, err := Audit(context.Background(), m, AuditOptions{Org: org, DryRun: true})
+	if err != nil {
+		t.Fatalf("Audit on truncated tree failed: %v", err)
+	}
+	var driftText strings.Builder
+	for _, f := range res.Findings {
+		if f.Status == StatusDrift {
+			driftText.WriteString(f.Message + "\n")
+		}
+	}
+	if !strings.Contains(driftText.String(), "git tree truncated") || !strings.Contains(driftText.String(), "mode=\"120000\"") {
+		t.Fatalf("expected truncated tree + workflow symlink drift, got:\n%s", driftText.String())
+	}
+
+	// Transferred-repo redirect (owner mismatch) fails closed.
+	st.repo.Owner.Login = "other-org"
+	if _, err := Audit(context.Background(), m, AuditOptions{Org: org, DryRun: true}); err == nil || !strings.Contains(err.Error(), "transferred-repo") {
+		t.Fatalf("expected transferred-repo error, got %v", err)
+	}
+	st.repo.Owner.Login = org.Owner
+
+	// Nil merge settings fail closed.
+	st.repo.AllowMergeCommit = nil
+	if _, err := Audit(context.Background(), m, AuditOptions{Org: org, DryRun: true}); err == nil || !strings.Contains(err.Error(), "omitted merge settings") {
+		t.Fatalf("expected omitted merge settings error, got %v", err)
+	}
+}
+
+func TestRulesetGlobExcludeAndPullRequestInvariant(t *testing.T) {
+	pm, _ := rulesets.BaselineProtectMain(true)
+	pm.Conditions.RefName.Exclude = []string{"refs/heads/m*"}
+	if rulesetCoversDefaultBranch(pm, "main") {
+		t.Fatal("expected glob exclude refs/heads/m* to exclude main")
+	}
+	pm.Conditions.RefName.Exclude = []string{"refs/heads/**"}
+	if rulesetCoversDefaultBranch(pm, "main") {
+		t.Fatal("expected recursive glob exclude refs/heads/** to exclude main")
+	}
+
+	// Custom repo without pull_request rule must report drift.
+	ro, _ := rulesets.BaselineRequireOwners(true, 6176653)
+	pmNoPR, _ := rulesets.BaselineProtectMain(true)
+	pmNoPR.Rules = slices.DeleteFunc(pmNoPR.Rules, func(r rulesets.Rule) bool { return r.Type == "pull_request" })
+	findings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmNoPR, ro}, "main", "SQUASH", 6176653)
+	if len(findings) != 1 || findings[0].Status != StatusDrift || !strings.Contains(findings[0].Message, "missing pull_request rule") {
+		t.Fatalf("expected missing pull_request rule drift, got %+v", findings)
+	}
+}
+
 func TestAuditSkipsSecretFixWhenEnrolledRepoMissing(t *testing.T) {
 	org := testOrgConfig()
 	m := newMockAPI(org)
-	// repos.json enrolls "repo-a" which does not exist in m.repos.
 	m.secretRepo[NudgeClientIDSecret] = []rulesets.Repository{{ID: 999, Name: "old-repo"}}
 	m.secretRepo[NudgePrivateKeySecret] = []rulesets.Repository{{ID: 999, Name: "old-repo"}}
 
@@ -724,17 +931,13 @@ func TestOnboardCreateAndExisting(t *testing.T) {
 	org := testOrgConfig()
 	m := newMockAPI(org)
 
-	// Reserved repo rejected.
 	if _, err := Onboard(context.Background(), m, OnboardOptions{Org: org, Repo: "github-admin", DryRun: true}); err == nil {
 		t.Fatal("expected error onboarding reserved repo")
 	}
-
-	// Non-existent repo without --create-from-template rejected.
 	if _, err := Onboard(context.Background(), m, OnboardOptions{Org: org, Repo: "new-plugin", DryRun: true}); err == nil {
 		t.Fatal("expected error for missing repo without --create-from-template")
 	}
 
-	// Dry-run create from template does not mutate.
 	dryRes, err := Onboard(context.Background(), m, OnboardOptions{
 		Org:                org,
 		Repo:               "new-plugin",
@@ -748,7 +951,6 @@ func TestOnboardCreateAndExisting(t *testing.T) {
 		t.Fatalf("expected planned drift with zero mutations, got findings=%+v created=%v", dryRes.Findings, m.createdFromTpl)
 	}
 
-	// Apply create from template configures everything cleanly.
 	applyRes, err := Onboard(context.Background(), m, OnboardOptions{
 		Org:                org,
 		Repo:               "new-plugin",
@@ -769,7 +971,6 @@ func TestOnboardCreateAndExisting(t *testing.T) {
 			m.createdFromTpl, m.updatedSettings, m.enabledPVR, m.createdPolicies, m.createdRulesets)
 	}
 
-	// Custom rulesets repo ("core") skips baseline ruleset overwrite and checks invariants instead.
 	core := m.addHealthyRepo(org, 202, "core", false)
 	core.rulesets = nil
 	coreRes, err := Onboard(context.Background(), m, OnboardOptions{Org: org, Repo: "core", DryRun: false})

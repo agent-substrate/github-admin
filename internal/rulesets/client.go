@@ -103,8 +103,13 @@ func (e *APIError) Error() string {
 
 // IsNotFound reports whether err is a GitHub API 404 response
 func IsNotFound(err error) bool {
+	return IsStatus(err, http.StatusNotFound)
+}
+
+// IsStatus reports whether err is a GitHub API response with HTTP status code
+func IsStatus(err error, code int) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+	return errors.As(err, &apiErr) && apiErr.StatusCode == code
 }
 
 // NewClient constructs a GitHub rulesets API client.

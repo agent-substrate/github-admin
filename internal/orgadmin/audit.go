@@ -29,7 +29,7 @@ import (
 // AuditOptions configures an org-wide drift audit and optional repair pass
 type AuditOptions struct {
 	Org           *config.OrgConfig
-	ReposJSONPath string // optional local repos.json; defaults to <org>/<runner_repo>@main:repos.json
+	ReposJSONPath string // optional local repos.json; defaults to <org>/<runner_repo>@refs/heads/main:repos.json
 	Fix           bool
 	DryRun        bool
 }
@@ -63,7 +63,7 @@ func (r *AuditResult) AutoFixableDriftCount() int {
 }
 
 func loadRemoteReposJSON(ctx context.Context, api API, org *config.OrgConfig) (*ReposConfig, error) {
-	cf, err := api.GetContent(ctx, org.Owner, org.RunnerRepo, defaultBranchName, "repos.json")
+	cf, err := api.GetContent(ctx, org.Owner, org.RunnerRepo, "refs/heads/"+defaultBranchName, "repos.json")
 	if err != nil {
 		return nil, fmt.Errorf("read %s/%s repos.json: %w", org.Owner, org.RunnerRepo, err)
 	}
@@ -85,7 +85,8 @@ func loadReposJSON(ctx context.Context, api API, opts AuditOptions) (*ReposConfi
 	return loadRemoteReposJSON(ctx, api, opts.Org)
 }
 
-// Audit checks org automation state against repos.json and optionally repairs auto-fixable drift
+// Audit checks org automation state against repos.json and optionally repairs auto-fixable drift.
+// On error, returns any partial findings recorded before the failure.
 func Audit(ctx context.Context, api API, opts AuditOptions) (*AuditResult, error) {
 	if opts.Org == nil {
 		return nil, errors.New("org config is required")
@@ -108,7 +109,7 @@ func Audit(ctx context.Context, api API, opts AuditOptions) (*AuditResult, error
 	for _, wf := range []string{"sweep.yaml", "reconcile.yaml"} {
 		f, err := checkWorkflowActive(ctx, api, org.Owner, org.RunnerRepo, wf, apply)
 		if err != nil {
-			return nil, err
+			return res, err
 		}
 		res.Findings = append(res.Findings, f)
 	}
@@ -116,14 +117,14 @@ func Audit(ctx context.Context, api API, opts AuditOptions) (*AuditResult, error
 	// 2. Check org enforce-DCO ruleset pins DCO across public repos.
 	fDCO, err := checkOrgEnforceDCO(ctx, api, org)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Findings = append(res.Findings, fDCO)
 
 	// 3. Resolve enrolled repos against active public org repositories.
 	publicRepos, err := api.ListPublicOrgRepos(ctx, org.Owner)
 	if err != nil {
-		return nil, fmt.Errorf("list public repos for %s: %w", org.Owner, err)
+		return res, fmt.Errorf("list public repos for %s: %w", org.Owner, err)
 	}
 	publicByName := make(map[string]rulesets.Repository, len(publicRepos))
 	publicByLower := make(map[string]rulesets.Repository, len(publicRepos))
@@ -176,7 +177,7 @@ func Audit(ctx context.Context, api API, opts AuditOptions) (*AuditResult, error
 	for _, secretName := range nudgeSecretNames {
 		f, err := checkAndFixOrgSecret(ctx, api, org.Owner, secretName, activeEnrolledIDs, allEnrolledResolved, apply)
 		if err != nil {
-			return nil, err
+			return res, err
 		}
 		res.Findings = append(res.Findings, f)
 	}
@@ -185,10 +186,10 @@ func Audit(ctx context.Context, api API, opts AuditOptions) (*AuditResult, error
 	for _, name := range activeEnrolled {
 		repoCfg := reposCfg.Enrolled[name]
 		repoFindings, err := auditEnrolledRepo(ctx, api, org, name, repoCfg, apply)
-		if err != nil {
-			return nil, err
-		}
 		res.Findings = append(res.Findings, repoFindings...)
+		if err != nil {
+			return res, err
+		}
 	}
 
 	return res, nil
@@ -273,6 +274,9 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 	if err != nil {
 		return nil, fmt.Errorf("get repository %s: %w", scope, err)
 	}
+	if err := checkRepoOwner(org, repo); err != nil {
+		return nil, err
+	}
 
 	var findings []Finding
 	defaultBranch := repo.DefaultBranch
@@ -290,24 +294,28 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 
 	fSettings, err := checkAndFixRepoSettings(ctx, api, org.Owner, repo, repoCfg.MergeMethod, apply)
 	if err != nil {
-		return nil, err
+		return findings, err
 	}
 	findings = append(findings, fSettings)
 
 	fPVR, err := checkAndFixPVR(ctx, api, org.Owner, repoName, apply)
 	if err != nil {
-		return nil, err
+		return findings, err
 	}
 	findings = append(findings, fPVR)
 
 	headSHA, err := api.GetBranchHeadSHA(ctx, org.Owner, repoName, defaultBranch)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %s default branch %q: %w", scope, defaultBranch, err)
+		return findings, fmt.Errorf("resolve %s default branch %q: %w", scope, defaultBranch, err)
+	}
+	snap, err := loadRepoTreeSnapshot(ctx, api, org.Owner, repoName, headSHA)
+	if err != nil {
+		return findings, err
 	}
 
-	includePRGate, prGateFinding, err := detectPRGateWorkflow(ctx, api, org.Owner, repoName, headSHA)
+	includePRGate, prGateFinding, err := detectAndValidatePRGateWorkflow(ctx, api, org, repoName, snap)
 	if err != nil {
-		return nil, err
+		return findings, err
 	}
 	if prGateFinding != nil {
 		findings = append(findings, *prGateFinding)
@@ -315,38 +323,38 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 
 	fPolicies, err := checkAndFixActionsPolicies(ctx, api, org.Owner, repoName, includePRGate, apply)
 	if err != nil {
-		return nil, err
+		return findings, err
 	}
 	findings = append(findings, fPolicies...)
 
 	fClassic, err := checkClassicBranchProtection(ctx, api, org.Owner, repoName, defaultBranch)
 	if err != nil {
-		return nil, err
+		return findings, err
 	}
 	findings = append(findings, fClassic)
 
-	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repoName, defaultBranch, repoCfg.MergeMethod, apply)
+	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repoName, defaultBranch, repoCfg, apply)
 	if err != nil {
-		return nil, err
+		return findings, err
 	}
 	findings = append(findings, fRulesets...)
 
-	fOwners, err := checkOwnersTree(ctx, api, org.Owner, repoName, headSHA)
+	fOwners, err := checkOwnersTree(ctx, api, org.Owner, repoName, snap)
 	if err != nil {
-		return nil, err
+		return findings, err
 	}
 	findings = append(findings, fOwners)
 
-	fWorkflows, err := checkCallerWorkflows(ctx, api, org, repoName, headSHA)
+	fWorkflows, err := checkCallerWorkflows(ctx, api, org, repoName, snap)
 	if err != nil {
-		return nil, err
+		return findings, err
 	}
 	findings = append(findings, fWorkflows...)
 
 	for _, wf := range []string{"automation-nudge.yaml", "automation-sweep-nudge.yaml"} {
 		fWF, err := checkWorkflowActive(ctx, api, org.Owner, repoName, wf, apply)
 		if err != nil {
-			return nil, err
+			return findings, err
 		}
 		findings = append(findings, fWF)
 	}

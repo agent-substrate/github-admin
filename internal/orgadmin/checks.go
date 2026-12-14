@@ -44,22 +44,100 @@ type Finding struct {
 	Message     string
 }
 
+type repoTreeSnapshot struct {
+	headSHA   string
+	truncated bool
+	entries   []rulesets.TreeEntry
+	byPath    map[string]rulesets.TreeEntry
+}
+
+func loadRepoTreeSnapshot(ctx context.Context, api API, owner, repo, headSHA string) (*repoTreeSnapshot, error) {
+	scope := owner + "/" + repo
+	entries, truncated, err := api.ListTree(ctx, owner, repo, headSHA)
+	if err != nil {
+		return nil, fmt.Errorf("list git tree for %s at %s: %w", scope, headSHA, err)
+	}
+	snap := &repoTreeSnapshot{
+		headSHA:   headSHA,
+		truncated: truncated,
+		entries:   entries,
+		byPath:    make(map[string]rulesets.TreeEntry, len(entries)),
+	}
+	if !truncated {
+		for _, e := range entries {
+			snap.byPath[e.Path] = e
+		}
+		return snap, nil
+	}
+
+	// On truncated trees, walk root and .github/workflows non-recursively to inspect exact git modes.
+	rootEntries, _, err := api.ListTreeNonRecursive(ctx, owner, repo, headSHA)
+	if err != nil {
+		return nil, fmt.Errorf("list root git tree for %s at %s: %w", scope, headSHA, err)
+	}
+	var ghDirSHA string
+	for _, e := range rootEntries {
+		snap.byPath[e.Path] = e
+		if e.Path == ".github" && e.Type == "tree" {
+			ghDirSHA = e.SHA
+		}
+	}
+	if ghDirSHA != "" {
+		ghEntries, _, err := api.ListTreeNonRecursive(ctx, owner, repo, ghDirSHA)
+		if err != nil {
+			return nil, fmt.Errorf("list .github git tree for %s at %s: %w", scope, headSHA, err)
+		}
+		var wfDirSHA string
+		for _, e := range ghEntries {
+			snap.byPath[".github/"+e.Path] = e
+			if e.Path == "workflows" && e.Type == "tree" {
+				wfDirSHA = e.SHA
+			}
+		}
+		if wfDirSHA != "" {
+			wfEntries, _, err := api.ListTreeNonRecursive(ctx, owner, repo, wfDirSHA)
+			if err != nil {
+				return nil, fmt.Errorf("list .github/workflows git tree for %s at %s: %w", scope, headSHA, err)
+			}
+			for _, e := range wfEntries {
+				snap.byPath[".github/workflows/"+e.Path] = e
+			}
+		}
+	}
+	return snap, nil
+}
+
+func isRegularBlobEntry(e rulesets.TreeEntry) bool {
+	return e.Type == "blob" && (e.Mode == "100644" || e.Mode == "100755")
+}
+
+func checkRepoOwner(org *config.OrgConfig, repo *rulesets.Repository) error {
+	if repo.Owner.Login != "" && !strings.EqualFold(repo.Owner.Login, org.Owner) {
+		return fmt.Errorf("repository %q resolved to owner %q, expected %q (possible transferred-repo redirect)", repo.Name, repo.Owner.Login, org.Owner)
+	}
+	return nil
+}
+
 func checkAndFixRepoSettings(ctx context.Context, api API, owner string, repo *rulesets.Repository, mergeMethod string, apply bool) (Finding, error) {
 	scope := owner + "/" + repo.Name
+	if repo.AllowSquashMerge == nil || repo.AllowMergeCommit == nil || repo.AllowRebaseMerge == nil || repo.DeleteBranchOnMerge == nil {
+		return Finding{}, fmt.Errorf("repository %s response omitted merge settings (admin read permission is required)", scope)
+	}
+
 	var issues []string
 	var patch rulesets.RepositorySettingsPatch
 
 	if mergeMethod == "" || mergeMethod == "SQUASH" {
-		if !boolVal(repo.AllowSquashMerge) {
+		if !*repo.AllowSquashMerge {
 			issues = append(issues, "allow_squash_merge=false")
 		}
-		if boolVal(repo.AllowMergeCommit) {
+		if *repo.AllowMergeCommit {
 			issues = append(issues, "allow_merge_commit=true")
 		}
-		if boolVal(repo.AllowRebaseMerge) {
+		if *repo.AllowRebaseMerge {
 			issues = append(issues, "allow_rebase_merge=true")
 		}
-		if !boolVal(repo.DeleteBranchOnMerge) {
+		if !*repo.DeleteBranchOnMerge {
 			issues = append(issues, "delete_branch_on_merge=false")
 		}
 		patch = rulesets.RepositorySettingsPatch{
@@ -71,17 +149,17 @@ func checkAndFixRepoSettings(ctx context.Context, api API, owner string, repo *r
 	} else {
 		switch mergeMethod {
 		case "MERGE":
-			if !boolVal(repo.AllowMergeCommit) {
+			if !*repo.AllowMergeCommit {
 				issues = append(issues, "allow_merge_commit=false")
 				patch.AllowMergeCommit = boolPtr(true)
 			}
 		case "REBASE":
-			if !boolVal(repo.AllowRebaseMerge) {
+			if !*repo.AllowRebaseMerge {
 				issues = append(issues, "allow_rebase_merge=false")
 				patch.AllowRebaseMerge = boolPtr(true)
 			}
 		}
-		if !boolVal(repo.DeleteBranchOnMerge) {
+		if !*repo.DeleteBranchOnMerge {
 			issues = append(issues, "delete_branch_on_merge=false")
 			patch.DeleteBranchOnMerge = boolPtr(true)
 		}
@@ -151,21 +229,41 @@ func checkAndFixPVR(ctx context.Context, api API, owner, repo string, apply bool
 	}, nil
 }
 
-func detectPRGateWorkflow(ctx context.Context, api API, owner, repo, ref string) (bool, *Finding, error) {
-	scope := owner + "/" + repo
-	cf, err := api.GetContent(ctx, owner, repo, ref, prGateWorkflowPath)
-	if err != nil {
-		if rulesets.IsNotFound(err) {
-			return false, nil, nil
-		}
-		return false, nil, fmt.Errorf("check %s in %s: %w", prGateWorkflowPath, scope, err)
+// detectAndValidatePRGateWorkflow checks whether pr-gate.yaml exists as a valid, org-scoped caller workflow.
+// Fails closed (returns include=false with a drift finding) if pr-gate.yaml is a symlink or fails validation.
+func detectAndValidatePRGateWorkflow(ctx context.Context, api API, org *config.OrgConfig, repo string, snap *repoTreeSnapshot) (bool, *Finding, error) {
+	scope := org.Owner + "/" + repo
+	entry, exists := snap.byPath[prGateWorkflowPath]
+	if !exists {
+		return false, nil, nil
 	}
-	if cf.Type != "file" {
+	if !isRegularBlobEntry(entry) {
 		return false, &Finding{
 			Scope:   scope,
-			Check:   "workflows",
+			Check:   "workflow:pr-gate",
 			Status:  StatusDrift,
-			Message: fmt.Sprintf("%s has type %q, expected regular file", prGateWorkflowPath, cf.Type),
+			Message: fmt.Sprintf("%s has git type=%q mode=%q, expected regular file (not adding to pull_request_target policy)", prGateWorkflowPath, entry.Type, entry.Mode),
+		}, nil
+	}
+	cf, err := api.GetContent(ctx, org.Owner, repo, snap.headSHA, prGateWorkflowPath)
+	if err != nil {
+		return false, nil, fmt.Errorf("read %s from %s: %w", prGateWorkflowPath, scope, err)
+	}
+	data, err := cf.DecodeBytes()
+	if err != nil {
+		return false, &Finding{
+			Scope:   scope,
+			Check:   "workflow:pr-gate",
+			Status:  StatusDrift,
+			Message: fmt.Sprintf("%s: %v (not adding to pull_request_target policy)", prGateWorkflowPath, err),
+		}, nil
+	}
+	if errs := validatePRGateWorkflow(data, org); len(errs) > 0 {
+		return false, &Finding{
+			Scope:   scope,
+			Check:   "workflow:pr-gate",
+			Status:  StatusDrift,
+			Message: fmt.Sprintf("%s failed validation: %s (not adding to pull_request_target policy)", prGateWorkflowPath, strings.Join(errs, "; ")),
 		}, nil
 	}
 	return true, nil, nil
@@ -185,11 +283,22 @@ func checkAndFixActionsPolicies(ctx context.Context, api API, owner, repo string
 	var matched []rulesets.ActionsPolicy
 	var findings []Finding
 	for _, p := range policies {
-		if p.Name == ActionsPolicyName {
+		isRepoOwned := p.SourceType == "" || strings.EqualFold(p.SourceType, "Repository")
+		if isRepoOwned && p.Name == ActionsPolicyName {
 			matched = append(matched, p)
 			continue
 		}
-		if policyAllowsEvent(p, "pull_request_target") {
+		allows, err := policyAllowsEvent(p, "pull_request_target")
+		if err != nil {
+			findings = append(findings, Finding{
+				Scope:   scope,
+				Check:   "actions-policy",
+				Status:  StatusDrift,
+				Message: fmt.Sprintf("active Actions policy %q (%s) has unreadable rules: %v", p.Name, p.SourceType, err),
+			})
+			continue
+		}
+		if allows {
 			findings = append(findings, Finding{
 				Scope:   scope,
 				Check:   "actions-policy",
@@ -258,7 +367,7 @@ func checkAndFixActionsPolicies(ctx context.Context, api API, owner, repo string
 			Scope:   scope,
 			Check:   "actions-policy",
 			Status:  StatusDrift,
-			Message: fmt.Sprintf("multiple Actions policies named %q exist (%d found)", ActionsPolicyName, len(matched)),
+			Message: fmt.Sprintf("multiple repo Actions policies named %q exist (%d found)", ActionsPolicyName, len(matched)),
 		})
 	}
 	return findings, nil
@@ -286,7 +395,7 @@ func checkClassicBranchProtection(ctx context.Context, api API, owner, repo, bra
 	}, nil
 }
 
-func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig, repo, defaultBranch, mergeMethod string, apply bool) ([]Finding, error) {
+func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig, repo, defaultBranch string, repoCfg EnrolledRepoConfig, apply bool) ([]Finding, error) {
 	scope := org.Owner + "/" + repo
 	existing, err := api.ListRulesets(ctx, org.Owner, repo)
 	if err != nil {
@@ -294,9 +403,22 @@ func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig
 	}
 
 	var findings []Finding
-	if org.HasCustomRulesets(repo) {
-		findings = append(findings, checkCustomRepoRulesetInvariants(scope, existing, defaultBranch, mergeMethod, org.OwnersAppID)...)
-	} else {
+	nonBaselineConfig := (repoCfg.Branches != "" && repoCfg.Branches != defaultBranch) ||
+		(repoCfg.MergeMethod != "" && repoCfg.MergeMethod != defaultMergeMethod) ||
+		repoCfg.AutoMerge
+
+	switch {
+	case org.HasCustomRulesets(repo):
+		findings = append(findings, checkCustomRepoRulesetInvariants(scope, existing, defaultBranch, repoCfg.MergeMethod, org.OwnersAppID)...)
+	case nonBaselineConfig:
+		findings = append(findings, Finding{
+			Scope:   scope,
+			Check:   "rulesets:baseline",
+			Status:  StatusDrift,
+			Message: fmt.Sprintf("repo uses non-baseline repos.json config (branches=%q, merge_method=%q, auto_merge=%v); add %q to custom_rulesets_repos instead of applying baseline rulesets", repoCfg.Branches, repoCfg.MergeMethod, repoCfg.AutoMerge, repo),
+		})
+		findings = append(findings, checkCustomRepoRulesetInvariants(scope, existing, defaultBranch, repoCfg.MergeMethod, org.OwnersAppID)...)
+	default:
 		wantProtect, err := rulesets.BaselineProtectMain(org.AdminBypass)
 		if err != nil {
 			return nil, err
@@ -306,10 +428,11 @@ func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig
 			return nil, err
 		}
 		for _, want := range []rulesets.Ruleset{wantProtect, wantOwners} {
-			f, err := reconcileOneRuleset(ctx, api, org.Owner, repo, existing, want, apply)
+			f, updated, err := reconcileOneRuleset(ctx, api, org.Owner, repo, existing, want, apply)
 			if err != nil {
 				return nil, err
 			}
+			existing = updated
 			findings = append(findings, f)
 		}
 	}
@@ -348,27 +471,64 @@ func checkAndFixRepoRulesets(ctx context.Context, api API, org *config.OrgConfig
 	return findings, nil
 }
 
-func reconcileOneRuleset(ctx context.Context, api API, owner, repo string, existing []rulesets.Ruleset, want rulesets.Ruleset, apply bool) (Finding, error) {
-	scope := owner + "/" + repo
-	var matches []rulesets.Ruleset
-	for _, rs := range existing {
-		if rs.Name == want.Name {
-			matches = append(matches, rs)
+// extraRulesetConfigReason returns a non-empty explanation when current has extra rule types or bypass
+// actors beyond desired so --fix does not silently drop repo-specific rules or bypasses.
+func extraRulesetConfigReason(current, desired rulesets.Ruleset) string {
+	wantRuleTypes := make(map[string]bool, len(desired.Rules))
+	for _, r := range desired.Rules {
+		wantRuleTypes[r.Type] = true
+	}
+	var extraRules []string
+	for _, r := range current.Rules {
+		if !wantRuleTypes[r.Type] {
+			extraRules = append(extraRules, r.Type)
 		}
 	}
-	switch len(matches) {
+	var extraActors []string
+	for _, a := range current.BypassActors {
+		if !slices.Contains(desired.BypassActors, a) {
+			extraActors = append(extraActors, fmt.Sprintf("%s:%d(%s)", a.ActorType, a.ActorID, a.BypassMode))
+		}
+	}
+	var parts []string
+	if len(extraRules) > 0 {
+		slices.Sort(extraRules)
+		parts = append(parts, "extra rules ["+strings.Join(extraRules, ", ")+"]")
+	}
+	if len(extraActors) > 0 {
+		slices.Sort(extraActors)
+		parts = append(parts, "extra bypass_actors ["+strings.Join(extraActors, ", ")+"]")
+	}
+	return strings.Join(parts, "; ")
+}
+
+func reconcileOneRuleset(ctx context.Context, api API, owner, repo string, existing []rulesets.Ruleset, want rulesets.Ruleset, apply bool) (Finding, []rulesets.Ruleset, error) {
+	scope := owner + "/" + repo
+	var matchIdxs []int
+	for i, rs := range existing {
+		if rs.Name == want.Name {
+			matchIdxs = append(matchIdxs, i)
+		}
+	}
+	switch len(matchIdxs) {
 	case 0:
 		if apply {
-			if _, err := api.CreateRuleset(ctx, owner, repo, want); err != nil {
-				return Finding{}, fmt.Errorf("create ruleset %q in %s: %w", want.Name, scope, err)
+			created, err := api.CreateRuleset(ctx, owner, repo, want)
+			if err != nil {
+				return Finding{}, existing, fmt.Errorf("create ruleset %q in %s: %w", want.Name, scope, err)
 			}
+			rs := want
+			if created != nil && created.ID > 0 {
+				rs = *created
+			}
+			existing = append(existing, rs)
 			return Finding{
 				Scope:       scope,
 				Check:       "ruleset:" + want.Name,
 				Status:      StatusFixed,
 				AutoFixable: true,
 				Message:     "created ruleset " + want.Name,
-			}, nil
+			}, existing, nil
 		}
 		return Finding{
 			Scope:       scope,
@@ -376,11 +536,13 @@ func reconcileOneRuleset(ctx context.Context, api API, owner, repo string, exist
 			Status:      StatusDrift,
 			AutoFixable: true,
 			Message:     "missing ruleset " + want.Name,
-		}, nil
+		}, existing, nil
 	case 1:
-		same, err := rulesets.RulesetsEqual(matches[0], want)
+		idx := matchIdxs[0]
+		cur := existing[idx]
+		same, err := rulesets.RulesetsEqual(cur, want)
 		if err != nil {
-			return Finding{}, fmt.Errorf("compare ruleset %q in %s: %w", want.Name, scope, err)
+			return Finding{}, existing, fmt.Errorf("compare ruleset %q in %s: %w", want.Name, scope, err)
 		}
 		if same {
 			return Finding{
@@ -388,19 +550,34 @@ func reconcileOneRuleset(ctx context.Context, api API, owner, repo string, exist
 				Check:   "ruleset:" + want.Name,
 				Status:  StatusOK,
 				Message: "up to date",
-			}, nil
+			}, existing, nil
+		}
+		if extra := extraRulesetConfigReason(cur, want); extra != "" {
+			return Finding{
+				Scope:   scope,
+				Check:   "ruleset:" + want.Name,
+				Status:  StatusDrift,
+				Message: fmt.Sprintf("ruleset %s has non-baseline config (%s); refusing automatic overwrite (add repo to custom_rulesets_repos or reconcile manually)", want.Name, extra),
+			}, existing, nil
 		}
 		if apply {
-			if _, err := api.UpdateRuleset(ctx, owner, repo, matches[0].ID, want); err != nil {
-				return Finding{}, fmt.Errorf("update ruleset %q in %s: %w", want.Name, scope, err)
+			updated, err := api.UpdateRuleset(ctx, owner, repo, cur.ID, want)
+			if err != nil {
+				return Finding{}, existing, fmt.Errorf("update ruleset %q in %s: %w", want.Name, scope, err)
 			}
+			rs := want
+			rs.ID = cur.ID
+			if updated != nil && updated.ID > 0 {
+				rs = *updated
+			}
+			existing[idx] = rs
 			return Finding{
 				Scope:       scope,
 				Check:       "ruleset:" + want.Name,
 				Status:      StatusFixed,
 				AutoFixable: true,
 				Message:     "updated ruleset " + want.Name,
-			}, nil
+			}, existing, nil
 		}
 		return Finding{
 			Scope:       scope,
@@ -408,15 +585,27 @@ func reconcileOneRuleset(ctx context.Context, api API, owner, repo string, exist
 			Status:      StatusDrift,
 			AutoFixable: true,
 			Message:     "configuration drift on ruleset " + want.Name,
-		}, nil
+		}, existing, nil
 	default:
 		return Finding{
 			Scope:   scope,
 			Check:   "ruleset:" + want.Name,
 			Status:  StatusDrift,
-			Message: fmt.Sprintf("multiple rulesets named %q exist (%d found)", want.Name, len(matches)),
-		}, nil
+			Message: fmt.Sprintf("multiple rulesets named %q exist (%d found)", want.Name, len(matchIdxs)),
+		}, existing, nil
 	}
+}
+
+func refExcludeMatchesBranch(pat, branchRef string) bool {
+	if pat == "~DEFAULT_BRANCH" || pat == "~ALL" || pat == branchRef {
+		return true
+	}
+	// Fail closed on GitHub fnmatch recursive globs or malformed patterns.
+	if strings.Contains(pat, "**") {
+		return true
+	}
+	matched, err := path.Match(pat, branchRef)
+	return err != nil || matched
 }
 
 func rulesetCoversDefaultBranch(rs rulesets.Ruleset, defaultBranch string) bool {
@@ -424,10 +613,10 @@ func rulesetCoversDefaultBranch(rs rulesets.Ruleset, defaultBranch string) bool 
 		return false
 	}
 	branchRef := "refs/heads/" + defaultBranch
-	if slices.Contains(rs.Conditions.RefName.Exclude, "~DEFAULT_BRANCH") ||
-		slices.Contains(rs.Conditions.RefName.Exclude, branchRef) ||
-		slices.Contains(rs.Conditions.RefName.Exclude, "~ALL") {
-		return false
+	for _, exc := range rs.Conditions.RefName.Exclude {
+		if refExcludeMatchesBranch(exc, branchRef) {
+			return false
+		}
 	}
 	return slices.Contains(rs.Conditions.RefName.Include, "~DEFAULT_BRANCH") ||
 		slices.Contains(rs.Conditions.RefName.Include, "~ALL") ||
@@ -439,6 +628,7 @@ func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset,
 		hasPinnedOwners bool
 		hasDeletion     bool
 		hasNonFF        bool
+		hasPullRequest  bool
 		hasMergeQueue   bool
 		mergeQueueOK    bool
 	)
@@ -452,6 +642,8 @@ func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset,
 				hasDeletion = true
 			case "non_fast_forward":
 				hasNonFF = true
+			case "pull_request":
+				hasPullRequest = true
 			case "merge_queue":
 				hasMergeQueue = true
 				var mq config.MergeQueueParameters
@@ -484,6 +676,9 @@ func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset,
 	if !hasNonFF {
 		issues = append(issues, "missing non_fast_forward protection on default branch")
 	}
+	if !hasPullRequest {
+		issues = append(issues, "missing pull_request rule on default branch")
+	}
 	if !hasMergeQueue {
 		issues = append(issues, "missing merge_queue on default branch")
 	} else if !mergeQueueOK {
@@ -494,7 +689,7 @@ func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset,
 			Scope:   scope,
 			Check:   "rulesets:custom",
 			Status:  StatusOK,
-			Message: "custom rulesets satisfy owners pin, deletion, non_fast_forward, and merge_queue invariants",
+			Message: "custom rulesets satisfy owners pin, deletion, non_fast_forward, pull_request, and merge_queue invariants",
 		}}
 	}
 	return []Finding{{
@@ -505,19 +700,18 @@ func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset,
 	}}
 }
 
-func checkOwnersTree(ctx context.Context, api API, owner, repo, headSHA string) (Finding, error) {
+func checkOwnersTree(ctx context.Context, api API, owner, repo string, snap *repoTreeSnapshot) (Finding, error) {
 	scope := owner + "/" + repo
-	entries, truncated, err := api.ListTree(ctx, owner, repo, headSHA)
-	if err != nil {
-		return Finding{}, fmt.Errorf("list git tree for %s at %s: %w", scope, headSHA, err)
-	}
-	if truncated {
-		return checkRootOwnersOnly(ctx, api, owner, repo, headSHA, "git tree truncated, validated root OWNERS only")
+	if snap.truncated {
+		return checkTruncatedRootOwners(ctx, api, owner, repo, snap)
 	}
 
-	var ownersPaths []string
-	var issues []string
-	for _, entry := range entries {
+	var (
+		ownersPaths   []string
+		issues        []string
+		sawRootOwners bool
+	)
+	for _, entry := range snap.entries {
 		if entry.Type == "tree" {
 			continue
 		}
@@ -536,6 +730,9 @@ func checkOwnersTree(ctx context.Context, api API, owner, repo, headSHA string) 
 		if isIgnoredOwnersDir(path.Dir(clean)) {
 			continue
 		}
+		if clean == "OWNERS" {
+			sawRootOwners = true
+		}
 		if entry.Mode != "100644" {
 			issues = append(issues, fmt.Sprintf("%s has git mode %q, expected 100644", clean, entry.Mode))
 			continue
@@ -544,9 +741,8 @@ func checkOwnersTree(ctx context.Context, api API, owner, repo, headSHA string) 
 	}
 	slices.Sort(ownersPaths)
 
-	hasRoot := false
 	for _, p := range ownersPaths {
-		cf, err := api.GetContent(ctx, owner, repo, headSHA, p)
+		cf, err := api.GetContent(ctx, owner, repo, snap.headSHA, p)
 		if err != nil {
 			return Finding{}, fmt.Errorf("read %s from %s: %w", p, scope, err)
 		}
@@ -560,14 +756,11 @@ func checkOwnersTree(ctx context.Context, api API, owner, repo, headSHA string) 
 			issues = append(issues, fmt.Sprintf("%s: %v", p, err))
 			continue
 		}
-		if p == "OWNERS" {
-			hasRoot = true
-			if len(cfg.Approvers) == 0 {
-				issues = append(issues, "root OWNERS must list at least one approver")
-			}
+		if p == "OWNERS" && len(cfg.Approvers) == 0 {
+			issues = append(issues, "root OWNERS must list at least one approver")
 		}
 	}
-	if !hasRoot {
+	if !sawRootOwners {
 		issues = append(issues, "root OWNERS file is missing")
 	}
 	if len(issues) > 0 {
@@ -586,25 +779,23 @@ func checkOwnersTree(ctx context.Context, api API, owner, repo, headSHA string) 
 	}, nil
 }
 
-func checkRootOwnersOnly(ctx context.Context, api API, owner, repo, ref, note string) (Finding, error) {
+func checkTruncatedRootOwners(ctx context.Context, api API, owner, repo string, snap *repoTreeSnapshot) (Finding, error) {
 	scope := owner + "/" + repo
 	var issues []string
-	if aliasEntry, err := api.GetContent(ctx, owner, repo, ref, "OWNERS_ALIASES"); err == nil {
-		if aliasEntry.Type != "dir" {
-			issues = append(issues, fmt.Sprintf("unsupported root OWNERS_ALIASES (%s) exists", aliasEntry.Type))
-		}
-	} else if !rulesets.IsNotFound(err) {
-		return Finding{}, fmt.Errorf("check OWNERS_ALIASES in %s: %w", scope, err)
+	if aliasEntry, ok := snap.byPath["OWNERS_ALIASES"]; ok && aliasEntry.Type != "tree" {
+		issues = append(issues, fmt.Sprintf("unsupported root OWNERS_ALIASES (type=%q mode=%q) exists", aliasEntry.Type, aliasEntry.Mode))
 	}
-
-	cf, err := api.GetContent(ctx, owner, repo, ref, "OWNERS")
-	if err != nil {
-		if rulesets.IsNotFound(err) {
-			issues = append(issues, "root OWNERS file is missing")
-		} else {
+	rootEntry, hasRoot := snap.byPath["OWNERS"]
+	switch {
+	case !hasRoot || rootEntry.Type == "tree":
+		issues = append(issues, "root OWNERS file is missing")
+	case rootEntry.Mode != "100644":
+		issues = append(issues, fmt.Sprintf("OWNERS has git mode %q, expected 100644", rootEntry.Mode))
+	default:
+		cf, err := api.GetContent(ctx, owner, repo, snap.headSHA, "OWNERS")
+		if err != nil {
 			return Finding{}, fmt.Errorf("read OWNERS in %s: %w", scope, err)
 		}
-	} else {
 		data, err := cf.DecodeBytes()
 		if err != nil {
 			issues = append(issues, fmt.Sprintf("OWNERS: %v", err))
@@ -614,23 +805,17 @@ func checkRootOwnersOnly(ctx context.Context, api API, owner, repo, ref, note st
 			issues = append(issues, "root OWNERS must list at least one approver")
 		}
 	}
-	if len(issues) > 0 {
-		return Finding{
-			Scope:   scope,
-			Check:   "owners",
-			Status:  StatusDrift,
-			Message: strings.Join(issues, "; "),
-		}, nil
-	}
+	// Fail closed on truncated trees so unverified subdirectory OWNERS never pass silently.
+	issues = append(issues, "git tree truncated: validated root OWNERS only (subdirectory OWNERS not scanned)")
 	return Finding{
 		Scope:   scope,
 		Check:   "owners",
-		Status:  StatusOK,
-		Message: note,
+		Status:  StatusDrift,
+		Message: strings.Join(issues, "; "),
 	}, nil
 }
 
-func checkCallerWorkflows(ctx context.Context, api API, org *config.OrgConfig, repo, ref string) ([]Finding, error) {
+func checkCallerWorkflows(ctx context.Context, api API, org *config.OrgConfig, repo string, snap *repoTreeSnapshot) ([]Finding, error) {
 	scope := org.Owner + "/" + repo
 	checks := []struct {
 		path     string
@@ -656,12 +841,17 @@ func checkCallerWorkflows(ctx context.Context, api API, org *config.OrgConfig, r
 
 	var issues []string
 	for _, c := range checks {
-		cf, err := api.GetContent(ctx, org.Owner, repo, ref, c.path)
+		entry, exists := snap.byPath[c.path]
+		if !exists {
+			issues = append(issues, "missing "+c.path)
+			continue
+		}
+		if !isRegularBlobEntry(entry) {
+			issues = append(issues, fmt.Sprintf("%s has git type=%q mode=%q, expected regular file", c.path, entry.Type, entry.Mode))
+			continue
+		}
+		cf, err := api.GetContent(ctx, org.Owner, repo, snap.headSHA, c.path)
 		if err != nil {
-			if rulesets.IsNotFound(err) {
-				issues = append(issues, "missing "+c.path)
-				continue
-			}
 			return nil, fmt.Errorf("read %s from %s: %w", c.path, scope, err)
 		}
 		data, err := cf.DecodeBytes()
@@ -746,8 +936,11 @@ func checkOrgEnforceDCO(ctx context.Context, api API, org *config.OrgConfig) (Fi
 	if err != nil {
 		return Finding{}, fmt.Errorf("list org rulesets for %s: %w", org.Owner, err)
 	}
-	var unpinned []string
-	foundDCO := false
+	var (
+		unpinned   []string
+		unreadable []string
+		foundDCO   bool
+	)
 	for _, rs := range orgRulesets {
 		if rs.Target != "branch" || rs.Enforcement != "active" {
 			continue
@@ -760,6 +953,7 @@ func checkOrgEnforceDCO(ctx context.Context, api API, org *config.OrgConfig) (Fi
 			}
 			var params rulesets.RequiredStatusChecksParameters
 			if err := json.Unmarshal(r.Parameters, &params); err != nil {
+				unreadable = append(unreadable, fmt.Sprintf("%s: %v", rs.Name, err))
 				continue
 			}
 			for _, sc := range params.RequiredStatusChecks {
@@ -780,6 +974,10 @@ func checkOrgEnforceDCO(ctx context.Context, api API, org *config.OrgConfig) (Fi
 		slices.Sort(unpinned)
 		issues = append(issues, "unpinned org required status checks: "+strings.Join(unpinned, ", "))
 	}
+	if len(unreadable) > 0 {
+		slices.Sort(unreadable)
+		issues = append(issues, "unreadable org required_status_checks: "+strings.Join(unreadable, ", "))
+	}
 	if len(issues) > 0 {
 		return Finding{
 			Scope:   org.Owner,
@@ -797,17 +995,17 @@ func checkOrgEnforceDCO(ctx context.Context, api API, org *config.OrgConfig) (Fi
 }
 
 func orgRulesetCoversPublicRepos(c rulesets.OrgRulesetConditions) bool {
-	if c.RepositoryName != nil &&
-		slices.Contains(c.RepositoryName.Include, "~ALL") &&
-		len(c.RepositoryName.Exclude) == 0 {
-		return true
+	if c.RepositoryName != nil && c.RepositoryProperty == nil {
+		return len(c.RepositoryName.Include) == 1 &&
+			c.RepositoryName.Include[0] == "~ALL" &&
+			len(c.RepositoryName.Exclude) == 0
 	}
-	if c.RepositoryProperty != nil && len(c.RepositoryProperty.Exclude) == 0 {
-		for _, prop := range c.RepositoryProperty.Include {
-			if prop.Name == "visibility" && prop.Source == "system" && slices.Contains(prop.PropertyValues, "public") {
-				return true
-			}
+	if c.RepositoryProperty != nil && c.RepositoryName == nil {
+		if len(c.RepositoryProperty.Exclude) != 0 || len(c.RepositoryProperty.Include) != 1 {
+			return false
 		}
+		prop := c.RepositoryProperty.Include[0]
+		return prop.Name == "visibility" && prop.Source == "system" && slices.Contains(prop.PropertyValues, "public")
 	}
 	return false
 }
