@@ -28,11 +28,12 @@ import (
 	"strings"
 
 	"github.com/agent-substrate/github-admin/internal/config"
+	"github.com/agent-substrate/github-admin/internal/orgadmin"
 	"github.com/agent-substrate/github-admin/internal/rulesets"
 )
 
 var (
-	errDriftDetected  = errors.New("ruleset drift detected")
+	errDriftDetected  = errors.New("drift detected")
 	validConfigPathRE = regexp.MustCompile(`^config/[A-Za-z0-9_.-]+\.yaml$`)
 	validGitHubNameRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 )
@@ -60,6 +61,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runReconcile(ctx, args[1:], false, stdout, stderr)
 	case "resolve":
 		return runResolve(args[1:], stdout, stderr)
+	case "onboard":
+		return runOnboard(ctx, args[1:], stdout, stderr)
+	case "audit":
+		return runAudit(ctx, args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
@@ -70,12 +75,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: github-admin <plan|apply|resolve> [flags]")
+	fmt.Fprintln(w, "Usage: github-admin <plan|apply|resolve|onboard|audit> [flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  plan     print planned ruleset changes without mutating GitHub")
 	fmt.Fprintln(w, "  apply    reconcile rulesets against GitHub (defaults to --dry-run=true)")
 	fmt.Fprintln(w, "  resolve  validate top-level config/*.yaml path and print target repo or schedule list")
+	fmt.Fprintln(w, "  onboard  bootstrap a public repository with baseline settings, policies, and rulesets")
+	fmt.Fprintln(w, "  audit    check org-wide automation drift against repos.json and optionally repair it")
 }
 
 func runResolve(args []string, stdout, stderr io.Writer) error {
@@ -267,4 +274,166 @@ func hasDrift(actions []rulesets.PlannedAction) bool {
 		}
 	}
 	return false
+}
+
+func runOnboard(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("onboard", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	orgConfigPath := fs.String("org-config", "", "path to org config YAML (e.g. config/orgs/agent-substrate.yaml)")
+	repo := fs.String("repo", "", "bare repository name to onboard")
+	createFromTpl := fs.Bool("create-from-template", false, "create public repository from the org template_repo if missing")
+	description := fs.String("description", "", "repository description when creating from template")
+	includePRGateStr := fs.String("include-pr-gate", "auto", "include .github/workflows/pr-gate.yaml in Actions policy: auto, true, or false")
+	dryRun := fs.Bool("dry-run", true, "print planned onboarding actions without mutating GitHub")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if *orgConfigPath == "" {
+		return errors.New("--org-config is required")
+	}
+	if *repo == "" {
+		return errors.New("--repo is required")
+	}
+
+	var includePRGate *bool
+	switch *includePRGateStr {
+	case "auto":
+	case "true":
+		v := true
+		includePRGate = &v
+	case "false":
+		v := false
+		includePRGate = &v
+	default:
+		return fmt.Errorf("invalid --include-pr-gate %q: must be auto, true, or false", *includePRGateStr)
+	}
+
+	orgCfg, err := config.LoadOrgFile(*orgConfigPath)
+	if err != nil {
+		return err
+	}
+	token := os.Getenv("GITHUB_TOKEN")
+	if token == "" {
+		return errors.New(`GITHUB_TOKEN is required (run: export GITHUB_TOKEN="$(gh auth token)")`)
+	}
+	client, err := rulesets.NewClient(token, os.Getenv("GITHUB_API_URL"))
+	if err != nil {
+		return err
+	}
+
+	res, err := orgadmin.Onboard(ctx, client, orgadmin.OnboardOptions{
+		Org:                orgCfg,
+		Repo:               *repo,
+		CreateFromTemplate: *createFromTpl,
+		Description:        *description,
+		IncludePRGate:      includePRGate,
+		DryRun:             *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+
+	printFindings(stdout, res.Findings)
+	if *dryRun {
+		fmt.Fprintln(stdout, "Dry-run mode: no changes applied. Re-run with --dry-run=false to apply.")
+	}
+	if !res.Enrolled {
+		fmt.Fprintf(stdout, "\nNext steps to enroll %s/%s:\n", orgCfg.Owner, *repo)
+		fmt.Fprintf(stdout, "  1. Add %q: {} under \"enrolled\" in %s/%s repos.json and merge.\n", *repo, orgCfg.Owner, orgCfg.RunnerRepo)
+		fmt.Fprintf(stdout, "  2. Sync org secrets and verify:\n")
+		fmt.Fprintf(stdout, "     go run ./cmd/github-admin audit --org-config %s --fix --dry-run=false\n", *orgConfigPath)
+	}
+	return nil
+}
+
+func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	orgConfigPath := fs.String("org-config", "", "path to org config YAML (e.g. config/orgs/agent-substrate.yaml)")
+	reposJSONPath := fs.String("repos-json", "", "optional local path to repos.json (defaults to <org>/<runner_repo>@main:repos.json)")
+	fix := fs.Bool("fix", false, "repair auto-fixable drift (requires --dry-run=false)")
+	dryRun := fs.Bool("dry-run", true, "report drift without mutating GitHub")
+	failOnDrift := fs.Bool("fail-on-drift", false, "exit with status 2 when drift remains")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if *orgConfigPath == "" {
+		return errors.New("--org-config is required")
+	}
+	if !*dryRun && !*fix {
+		return errors.New("--dry-run=false requires --fix")
+	}
+
+	orgCfg, err := config.LoadOrgFile(*orgConfigPath)
+	if err != nil {
+		return err
+	}
+	token := os.Getenv("GITHUB_TOKEN")
+	if token == "" {
+		return errors.New(`GITHUB_TOKEN is required (run: export GITHUB_TOKEN="$(gh auth token)")`)
+	}
+	client, err := rulesets.NewClient(token, os.Getenv("GITHUB_API_URL"))
+	if err != nil {
+		return err
+	}
+
+	res, err := orgadmin.Audit(ctx, client, orgadmin.AuditOptions{
+		Org:           orgCfg,
+		ReposJSONPath: *reposJSONPath,
+		Fix:           *fix,
+		DryRun:        *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+
+	printFindings(stdout, res.Findings)
+	okCount, fixedCount, driftCount, autoFixCount := countFindings(res.Findings)
+	fmt.Fprintf(stdout, "\nAudit summary for %s (%d enrolled repo(s)): %d ok, %d fixed, %d drift (%d auto-fixable).\n",
+		orgCfg.Owner, len(res.Enrolled), okCount, fixedCount, driftCount, autoFixCount)
+
+	if *dryRun && autoFixCount > 0 {
+		if *fix {
+			fmt.Fprintln(stdout, "Dry-run mode: pass --dry-run=false with --fix to apply changes.")
+		} else {
+			fmt.Fprintln(stdout, "Dry-run mode: pass --fix --dry-run=false to repair auto-fixable drift.")
+		}
+	}
+	if *failOnDrift && res.HasDrift() {
+		return errDriftDetected
+	}
+	return nil
+}
+
+func printFindings(w io.Writer, findings []orgadmin.Finding) {
+	for _, f := range findings {
+		tag := string(f.Status)
+		if f.Status == orgadmin.StatusDrift && f.AutoFixable {
+			tag = "drift(fix)"
+		}
+		fmt.Fprintf(w, "%-10s %-34s %-32s %s\n", tag, f.Scope, f.Check, f.Message)
+	}
+}
+
+func countFindings(findings []orgadmin.Finding) (ok, fixed, drift, autoFix int) {
+	for _, f := range findings {
+		switch f.Status {
+		case orgadmin.StatusOK:
+			ok++
+		case orgadmin.StatusFixed:
+			fixed++
+		case orgadmin.StatusDrift:
+			drift++
+			if f.AutoFixable {
+				autoFix++
+			}
+		}
+	}
+	return ok, fixed, drift, autoFix
 }

@@ -342,9 +342,9 @@ func TestRulesetsEqualNormalization(t *testing.T) {
 			}`),
 		}},
 	}
-	same, err := rulesetsEqual(reorderedWithDefaults, desired)
+	same, err := RulesetsEqual(reorderedWithDefaults, desired)
 	if err != nil {
-		t.Fatalf("rulesetsEqual failed: %v", err)
+		t.Fatalf("RulesetsEqual failed: %v", err)
 	}
 	if !same {
 		t.Fatal("expected reordered ruleset with extra server defaults to match")
@@ -362,9 +362,9 @@ func TestRulesetsEqualNormalization(t *testing.T) {
 			]
 		}`),
 	}}
-	same, err = rulesetsEqual(drifted, desired)
+	same, err = RulesetsEqual(drifted, desired)
 	if err != nil {
-		t.Fatalf("rulesetsEqual failed: %v", err)
+		t.Fatalf("RulesetsEqual failed: %v", err)
 	}
 	if same {
 		t.Fatal("expected missing integration_id to report drift")
@@ -381,9 +381,9 @@ func TestRulesetsEqualNormalization(t *testing.T) {
 			]
 		}`),
 	}}
-	same, err = rulesetsEqual(missingField, desired)
+	same, err = RulesetsEqual(missingField, desired)
 	if err != nil {
-		t.Fatalf("rulesetsEqual failed: %v", err)
+		t.Fatalf("RulesetsEqual failed: %v", err)
 	}
 	if same {
 		t.Fatal("expected omitted managed parameter key to report drift")
