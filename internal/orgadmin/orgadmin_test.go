@@ -668,11 +668,12 @@ func TestParseReposJSON(t *testing.T) {
 }
 
 func TestParseOwnersStrict(t *testing.T) {
-	cfg, err := ParseOwners([]byte("approvers:\n  - Alice\n  - bob\nreviewers: [carol]\noptions:\n  no_parent_owners: true\n"))
+	cfg, err := ParseOwners([]byte("approvers:\n  - Alice\n  - bob\nreviewers: [carol]\nemeritus_approvers:\n  - OldLead\nemeritus_reviewers: [FormerRev]\noptions:\n  no_parent_owners: true\n"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !slices.Equal(cfg.Approvers, []string{"alice", "bob"}) || !slices.Equal(cfg.Reviewers, []string{"carol"}) || !cfg.NoParentOwners {
+	if !slices.Equal(cfg.Approvers, []string{"alice", "bob"}) || !slices.Equal(cfg.Reviewers, []string{"carol"}) ||
+		!slices.Equal(cfg.EmeritusApprovers, []string{"oldlead"}) || !slices.Equal(cfg.EmeritusReviewers, []string{"formerrev"}) || !cfg.NoParentOwners {
 		t.Fatalf("unexpected parsed owners: %+v", cfg)
 	}
 
@@ -683,6 +684,9 @@ func TestParseOwnersStrict(t *testing.T) {
 		"approvers:\n  - org/team\n",
 		"approvers:\n  - alice\nunknown: []\n",
 		"approvers: []\noptions:\n  no_parent_owners: true\n",
+		"emeritus_approvers:\n  - old\noptions:\n  no_parent_owners: true\n",
+		"emeritus_approvers:\n  - @bad\n",
+		"emeritus_reviewers:\n  - a\nemeritus_reviewers:\n  - b\n",
 		"approvers:\n  - alice\n---\napprovers:\n  - bob\n",
 	}
 	for _, raw := range bad {

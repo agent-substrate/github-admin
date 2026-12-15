@@ -28,9 +28,11 @@ import (
 
 // OwnersConfig mirrors github-automation's strict OWNERS file schema
 type OwnersConfig struct {
-	Approvers      []string
-	Reviewers      []string
-	NoParentOwners bool
+	Approvers         []string
+	Reviewers         []string
+	EmeritusApprovers []string
+	EmeritusReviewers []string
+	NoParentOwners    bool
 }
 
 const maxOwnersFileBytes = 1 << 20
@@ -43,6 +45,8 @@ const (
 	ownersSectionNone ownersSection = iota
 	ownersSectionApprovers
 	ownersSectionReviewers
+	ownersSectionEmeritusApprovers
+	ownersSectionEmeritusReviewers
 	ownersSectionOptions
 )
 
@@ -68,18 +72,20 @@ func ParseOwners(data []byte) (OwnersConfig, error) {
 	}
 
 	var (
-		cfg                OwnersConfig
-		section            = ownersSectionNone
-		sectionAllowsBlock bool
-		seqIndent          = -1
-		optIndent          = -1
-		seenDocStart       bool
-		seenDocEnd         bool
-		seenAnyContent     bool
-		seenApprovers      bool
-		seenReviewers      bool
-		seenOptions        bool
-		seenNoParent       bool
+		cfg                   OwnersConfig
+		section               = ownersSectionNone
+		sectionAllowsBlock    bool
+		seqIndent             = -1
+		optIndent             = -1
+		seenDocStart          bool
+		seenDocEnd            bool
+		seenAnyContent        bool
+		seenApprovers         bool
+		seenReviewers         bool
+		seenEmeritusApprovers bool
+		seenEmeritusReviewers bool
+		seenOptions           bool
+		seenNoParent          bool
 	)
 
 	lines := strings.Split(text, "\n")
@@ -122,7 +128,9 @@ func ParseOwners(data []byte) (OwnersConfig, error) {
 		seenAnyContent = true
 
 		if trimmed[0] == '-' && (len(trimmed) == 1 || trimmed[1] == ' ' || trimmed[1] == '\t') {
-			if !sectionAllowsBlock || (section != ownersSectionApprovers && section != ownersSectionReviewers) {
+			isHandleSection := section == ownersSectionApprovers || section == ownersSectionReviewers ||
+				section == ownersSectionEmeritusApprovers || section == ownersSectionEmeritusReviewers
+			if !sectionAllowsBlock || !isHandleSection {
 				return OwnersConfig{}, fmt.Errorf("OWNERS line %d: unexpected list item", lineNum)
 			}
 			if seqIndent == -1 {
@@ -140,10 +148,15 @@ func ParseOwners(data []byte) (OwnersConfig, error) {
 			if err != nil {
 				return OwnersConfig{}, fmt.Errorf("OWNERS line %d: %w", lineNum, err)
 			}
-			if section == ownersSectionApprovers {
+			switch section {
+			case ownersSectionApprovers:
 				cfg.Approvers = append(cfg.Approvers, handle)
-			} else {
+			case ownersSectionReviewers:
 				cfg.Reviewers = append(cfg.Reviewers, handle)
+			case ownersSectionEmeritusApprovers:
+				cfg.EmeritusApprovers = append(cfg.EmeritusApprovers, handle)
+			case ownersSectionEmeritusReviewers:
+				cfg.EmeritusReviewers = append(cfg.EmeritusReviewers, handle)
 			}
 			continue
 		}
@@ -231,6 +244,40 @@ func ParseOwners(data []byte) (OwnersConfig, error) {
 			} else {
 				return OwnersConfig{}, fmt.Errorf("OWNERS line %d: invalid value for reviewers", lineNum)
 			}
+		case "emeritus_approvers":
+			if seenEmeritusApprovers {
+				return OwnersConfig{}, fmt.Errorf("OWNERS line %d: duplicate field %q", lineNum, key)
+			}
+			seenEmeritusApprovers = true
+			section = ownersSectionEmeritusApprovers
+			if isOwnersBlankOrComment(val) {
+				sectionAllowsBlock = true
+			} else if strings.HasPrefix(val, "[") {
+				handles, err := parseOwnersFlowHandles(val)
+				if err != nil {
+					return OwnersConfig{}, fmt.Errorf("OWNERS line %d: %w", lineNum, err)
+				}
+				cfg.EmeritusApprovers = handles
+			} else {
+				return OwnersConfig{}, fmt.Errorf("OWNERS line %d: invalid value for emeritus_approvers", lineNum)
+			}
+		case "emeritus_reviewers":
+			if seenEmeritusReviewers {
+				return OwnersConfig{}, fmt.Errorf("OWNERS line %d: duplicate field %q", lineNum, key)
+			}
+			seenEmeritusReviewers = true
+			section = ownersSectionEmeritusReviewers
+			if isOwnersBlankOrComment(val) {
+				sectionAllowsBlock = true
+			} else if strings.HasPrefix(val, "[") {
+				handles, err := parseOwnersFlowHandles(val)
+				if err != nil {
+					return OwnersConfig{}, fmt.Errorf("OWNERS line %d: %w", lineNum, err)
+				}
+				cfg.EmeritusReviewers = handles
+			} else {
+				return OwnersConfig{}, fmt.Errorf("OWNERS line %d: invalid value for emeritus_reviewers", lineNum)
+			}
 		case "options":
 			if seenOptions {
 				return OwnersConfig{}, fmt.Errorf("OWNERS line %d: duplicate field %q", lineNum, key)
@@ -257,6 +304,14 @@ func ParseOwners(data []byte) (OwnersConfig, error) {
 		return OwnersConfig{}, err
 	}
 	cfg.Reviewers, err = normalizeOwnersHandles("reviewers", cfg.Reviewers)
+	if err != nil {
+		return OwnersConfig{}, err
+	}
+	cfg.EmeritusApprovers, err = normalizeOwnersHandles("emeritus_approvers", cfg.EmeritusApprovers)
+	if err != nil {
+		return OwnersConfig{}, err
+	}
+	cfg.EmeritusReviewers, err = normalizeOwnersHandles("emeritus_reviewers", cfg.EmeritusReviewers)
 	if err != nil {
 		return OwnersConfig{}, err
 	}
