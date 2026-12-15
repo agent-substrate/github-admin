@@ -106,7 +106,7 @@ func Audit(ctx context.Context, api API, opts AuditOptions) (*AuditResult, error
 	}
 
 	// 1. Check automation-runner workflow states (catches 60-day schedule auto-disable or manual disable).
-	for _, wf := range []string{"sweep.yaml", "reconcile.yaml"} {
+	for _, wf := range []string{"sweep.yaml", "reconcile.yaml", "verify.yaml"} {
 		f, err := checkWorkflowActive(ctx, api, org.Owner, org.RunnerRepo, wf, apply)
 		if err != nil {
 			return res, err
@@ -292,7 +292,7 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 		})
 	}
 
-	fSettings, err := checkAndFixRepoSettings(ctx, api, org.Owner, repo, repoCfg.MergeMethod, apply)
+	fSettings, err := checkAndFixRepoSettings(ctx, api, org.Owner, repo, repoCfg.MergeMethod, false, apply)
 	if err != nil {
 		return findings, err
 	}
@@ -303,6 +303,11 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 		return findings, err
 	}
 	findings = append(findings, fPVR)
+
+	managedBranches, err := resolveManagedBranches(ctx, api, org.Owner, repoName, defaultBranch, repoCfg.Branches)
+	if err != nil {
+		return findings, err
+	}
 
 	headSHA, err := api.GetBranchHeadSHA(ctx, org.Owner, repoName, defaultBranch)
 	if err != nil {
@@ -319,11 +324,22 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 	}
 	findings = append(findings, fOwners)
 
-	fWorkflows, nudgeValid, err := checkCallerWorkflows(ctx, api, org, repoName, snap)
+	fWorkflows, nudgeValid, err := checkCallerWorkflows(ctx, api, org, repoName, snap, managedBranches)
 	if err != nil {
 		return findings, err
 	}
 	findings = append(findings, fWorkflows...)
+
+	for _, br := range managedBranches {
+		if br == defaultBranch {
+			continue
+		}
+		fBranch, err := checkReleaseBranchOwnersAndWorkflows(ctx, api, org, repoName, br, managedBranches)
+		if err != nil {
+			return findings, err
+		}
+		findings = append(findings, fBranch...)
+	}
 
 	includePRGate, prGateFinding, err := detectAndValidatePRGateWorkflow(ctx, api, org, repoName, snap)
 	if err != nil {
@@ -339,10 +355,6 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 	}
 	findings = append(findings, fPolicies...)
 
-	managedBranches, err := resolveManagedBranches(ctx, api, org.Owner, repoName, defaultBranch, repoCfg.Branches)
-	if err != nil {
-		return findings, err
-	}
 	for _, br := range managedBranches {
 		fClassic, err := checkClassicBranchProtection(ctx, api, org.Owner, repoName, br)
 		if err != nil {
@@ -351,13 +363,18 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 		findings = append(findings, fClassic)
 	}
 
-	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repoName, defaultBranch, managedBranches, repoCfg, fOwners.Status == StatusOK && nudgeValid, apply)
+	// On already-enrolled repos, recreate missing require-owners so merges fail closed.
+	fRulesets, err := checkAndFixRepoRulesets(ctx, api, org, repoName, defaultBranch, managedBranches, repoCfg, true, apply)
 	if err != nil {
 		return findings, err
 	}
 	findings = append(findings, fRulesets...)
 
-	for _, wf := range []string{"automation-nudge.yaml", "automation-sweep-nudge.yaml", "owners-review-trigger.yaml", "retest.yaml"} {
+	wfStates := []string{"automation-nudge.yaml", "automation-sweep-nudge.yaml", "owners-review-trigger.yaml", "retest.yaml"}
+	if _, hasPRGate := snap.byPath[prGateWorkflowPath]; hasPRGate {
+		wfStates = append(wfStates, "pr-gate.yaml")
+	}
+	for _, wf := range wfStates {
 		fWF, err := checkWorkflowActive(ctx, api, org.Owner, repoName, wf, apply)
 		if err != nil {
 			return findings, err

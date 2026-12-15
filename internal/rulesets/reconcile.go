@@ -353,6 +353,28 @@ func BaselineRequireOwners(adminBypass bool, integrationID int64) (Ruleset, erro
 	})
 }
 
+// BaselineProtectTags returns the default tag-immutability ruleset on refs/tags/v*
+// so Write maintainers can create new release tags while published tags cannot be overwritten or deleted.
+func BaselineProtectTags(adminBypass bool) Ruleset {
+	return Ruleset{
+		Name:         "protect-tags",
+		Target:       "tag",
+		Enforcement:  "active",
+		BypassActors: adminBypassActors(adminBypass),
+		Conditions: Conditions{
+			RefName: RefNameCondition{
+				Include: []string{"refs/tags/v*"},
+				Exclude: []string{},
+			},
+		},
+		Rules: []Rule{
+			{Type: "update"},
+			{Type: "deletion"},
+			{Type: "non_fast_forward"},
+		},
+	}
+}
+
 func buildReleaseMergeQueueRuleset(cfg *config.RepoConfig, branch string) (Ruleset, error) {
 	params, err := json.Marshal(cfg.ReleaseMergeQueues.Parameters)
 	if err != nil {

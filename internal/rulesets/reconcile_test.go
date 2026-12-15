@@ -396,3 +396,32 @@ func TestApplyUnknownActionKind(t *testing.T) {
 		t.Fatal("expected error for unknown action kind")
 	}
 }
+
+func TestBaselineProtectTags(t *testing.T) {
+	rs := BaselineProtectTags(true)
+	if rs.Name != "protect-tags" || rs.Target != "tag" || rs.Enforcement != "active" {
+		t.Fatalf("unexpected protect-tags metadata: %+v", rs)
+	}
+	if len(rs.Conditions.RefName.Include) != 1 || rs.Conditions.RefName.Include[0] != "refs/tags/v*" {
+		t.Fatalf("unexpected protect-tags ref_name include: %+v", rs.Conditions.RefName)
+	}
+	gotRules := make(map[string]bool, len(rs.Rules))
+	for _, r := range rs.Rules {
+		gotRules[r.Type] = true
+	}
+	for _, want := range []string{"update", "deletion", "non_fast_forward"} {
+		if !gotRules[want] {
+			t.Errorf("expected rule %q in protect-tags, got %+v", want, rs.Rules)
+		}
+	}
+	if gotRules["creation"] {
+		t.Errorf("protect-tags baseline must not include creation rule")
+	}
+	if len(rs.BypassActors) != 1 || rs.BypassActors[0].ActorType != "RepositoryRole" || rs.BypassActors[0].ActorID != 5 {
+		t.Fatalf("unexpected bypass actors: %+v", rs.BypassActors)
+	}
+	noBypass := BaselineProtectTags(false)
+	if len(noBypass.BypassActors) != 0 {
+		t.Fatalf("expected empty bypass actors when adminBypass=false, got %+v", noBypass.BypassActors)
+	}
+}

@@ -194,7 +194,42 @@ func hasExplicitNudgeSecrets(n yaml.Node) error {
 	return nil
 }
 
-func validateAutomationNudgeWorkflow(data []byte, org *config.OrgConfig) []string {
+func extractPushBranches(onNode yaml.Node) ([]string, bool) {
+	if onNode.Kind != yaml.MappingNode {
+		return nil, false
+	}
+	for i := 0; i+1 < len(onNode.Content); i += 2 {
+		if onNode.Content[i].Value != "push" {
+			continue
+		}
+		pushVal := onNode.Content[i+1]
+		if pushVal.Kind != yaml.MappingNode {
+			// bare "push:" with no branches filter triggers on all branches
+			return nil, true
+		}
+		for j := 0; j+1 < len(pushVal.Content); j += 2 {
+			if pushVal.Content[j].Value != "branches" {
+				continue
+			}
+			brVal := pushVal.Content[j+1]
+			if brVal.Kind != yaml.SequenceNode {
+				return nil, false
+			}
+			var patterns []string
+			for _, item := range brVal.Content {
+				if item.Kind == yaml.ScalarNode && strings.TrimSpace(item.Value) != "" {
+					patterns = append(patterns, strings.TrimSpace(item.Value))
+				}
+			}
+			return patterns, false
+		}
+		// push mapping without branches filter triggers on all branches
+		return nil, true
+	}
+	return nil, false
+}
+
+func validateAutomationNudgeWorkflow(data []byte, org *config.OrgConfig, managedBranches []string) []string {
 	doc, events, err := parseWorkflowStrict(data)
 	if err != nil {
 		return []string{fmt.Sprintf("invalid YAML: %v", err)}
@@ -206,6 +241,16 @@ func validateAutomationNudgeWorkflow(data []byte, org *config.OrgConfig) []strin
 	for _, req := range []string{"pull_request_target", "merge_group", "workflow_run", "issue_comment", "push"} {
 		if !events[req] {
 			errs = append(errs, "missing on."+req+" trigger")
+		}
+	}
+	if events["push"] && len(managedBranches) > 1 {
+		pushPatterns, matchesAll := extractPushBranches(doc.On)
+		if !matchesAll {
+			for _, br := range managedBranches {
+				if !matchBranchPatterns(br, pushPatterns) {
+					errs = append(errs, fmt.Sprintf("on.push.branches %v does not cover managed branch %q", pushPatterns, br))
+				}
+			}
 		}
 	}
 	if !isEmptyPermissions(doc.Permissions) {

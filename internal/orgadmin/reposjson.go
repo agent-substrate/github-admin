@@ -45,6 +45,7 @@ type EnrolledRepoConfig struct {
 	DefaultBranch string
 	AutoMerge     bool
 	MergeMethod   string
+	Enqueue       bool
 }
 
 type rawEnrolledRepoConfig struct {
@@ -52,6 +53,7 @@ type rawEnrolledRepoConfig struct {
 	DefaultBranch *string
 	AutoMerge     *bool
 	MergeMethod   *string
+	Enqueue       *bool
 }
 
 // EnrolledNames returns enrolled repository names sorted alphabetically
@@ -146,6 +148,7 @@ func ParseReposJSON(data []byte, org *config.OrgConfig) (*ReposConfig, error) {
 	def, err := validateEnrolledOverride(rawDefault, EnrolledRepoConfig{
 		DefaultBranch: defaultBranchName,
 		MergeMethod:   defaultMergeMethod,
+		Enqueue:       true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("default: %w", err)
@@ -280,6 +283,12 @@ func decodeRawEnrolledRepoConfig(dec *json.Decoder) (*rawEnrolledRepoConfig, err
 				return nil, errors.New(`field "merge_method" must be a string`)
 			}
 			raw.MergeMethod = &s
+		case "enqueue":
+			b, ok := valTok.(bool)
+			if !ok {
+				return nil, errors.New(`field "enqueue" must be a boolean`)
+			}
+			raw.Enqueue = &b
 		default:
 			return nil, fmt.Errorf("unknown field %q", field)
 		}
@@ -322,11 +331,16 @@ func validateEnrolledOverride(raw *rawEnrolledRepoConfig, base EnrolledRepoConfi
 			return EnrolledRepoConfig{}, fmt.Errorf("invalid merge_method %q", mergeMethod)
 		}
 	}
+	enqueue := base.Enqueue
+	if raw.Enqueue != nil {
+		enqueue = *raw.Enqueue
+	}
 	return EnrolledRepoConfig{
 		Branches:      branches,
 		DefaultBranch: defaultBranch,
 		AutoMerge:     autoMerge,
 		MergeMethod:   mergeMethod,
+		Enqueue:       enqueue,
 	}, nil
 }
 
