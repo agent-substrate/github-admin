@@ -13,8 +13,9 @@
 # limitations under the License.
 
 # Admin-only ruleset reconciliation workflow.
-# Runs dry-run drift checks on schedule and requires explicit workflow_dispatch
-# with dry_run: false to apply changes.
+# Requires explicit workflow_dispatch (with dry_run: false from refs/heads/main to apply).
+# Scheduled drift checks live in sync-schedule.yaml so GitHub's 60-day schedule
+# auto-disable on quiet public repos cannot disable manual applies.
 name: sync-rulesets
 on:
   workflow_dispatch:
@@ -27,8 +28,6 @@ on:
         description: print plan without mutating GitHub
         type: boolean
         default: true
-  schedule:
-    - cron: '17 6 * * 1-5'
 
 permissions: {}
 
@@ -52,8 +51,8 @@ jobs:
 
   discover:
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.dry_run != false || github.ref == 'refs/heads/main'))
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.dry_run != false || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -76,24 +75,19 @@ jobs:
           EXPECTED_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          if [[ "${EVENT_NAME}" == "schedule" ]]; then
-            configs="$("${RUNNER_TEMP}/github-admin" resolve --list-schedule --expected-owner="${EXPECTED_OWNER}")"
-            test -n "${configs}"
-            printf 'configs=%s\n' "${configs}" >> "${GITHUB_OUTPUT}"
-          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
-            repo="$("${RUNNER_TEMP}/github-admin" resolve --config="${CONFIG_PATH}" --expected-owner="${EXPECTED_OWNER}")"
-            test -n "${repo}"
-            printf 'configs=["%s"]\n' "${CONFIG_PATH}" >> "${GITHUB_OUTPUT}"
-          else
+          if [[ "${EVENT_NAME}" != "workflow_dispatch" ]]; then
             >&2 echo "unsupported event: ${EVENT_NAME}"
             exit 1
           fi
+          repo="$("${RUNNER_TEMP}/github-admin" resolve --config="${CONFIG_PATH}" --expected-owner="${EXPECTED_OWNER}")"
+          test -n "${repo}"
+          printf 'configs=["%s"]\n' "${CONFIG_PATH}" >> "${GITHUB_OUTPUT}"
 
   plan:
     needs: discover
     if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.dry_run != false || github.ref == 'refs/heads/main'))
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.dry_run != false || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
@@ -136,7 +130,7 @@ jobs:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CONFIG_PATH: ${{ steps.resolve.outputs.config }}
           TARGET_REPO: ${{ steps.resolve.outputs.repo }}
-          FAIL_ON_DRIFT: ${{ github.event_name == 'schedule' || inputs.dry_run != false }}
+          FAIL_ON_DRIFT: ${{ inputs.dry_run != false }}
         run: >-
           "${RUNNER_TEMP}/github-admin" plan
           --config="${CONFIG_PATH}"

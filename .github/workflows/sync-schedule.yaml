@@ -1,0 +1,106 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Scheduled read-only ruleset drift check.
+# Kept separate from sync.yaml so GitHub's 60-day schedule auto-disable on
+# quiet public repositories cannot disable manual workflow_dispatch applies.
+name: sync-rulesets-schedule
+on:
+  schedule:
+    - cron: '17 6 * * 1-5'
+
+permissions: {}
+
+concurrency:
+  group: sync-rulesets
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      configs: ${{ steps.list.outputs.configs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build github-admin
+        run: go build -o "${RUNNER_TEMP}/github-admin" ./cmd/github-admin
+      - name: Discover scheduled configs
+        id: list
+        env:
+          EXPECTED_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          configs="$("${RUNNER_TEMP}/github-admin" resolve --list-schedule --expected-owner="${EXPECTED_OWNER}")"
+          test -n "${configs}"
+          printf 'configs=%s\n' "${configs}" >> "${GITHUB_OUTPUT}"
+
+  plan:
+    needs: discover
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ${{ fromJson(needs.discover.outputs.configs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build github-admin
+        run: go build -o "${RUNNER_TEMP}/github-admin" ./cmd/github-admin
+      - name: Validate config and target repository
+        id: resolve
+        env:
+          CONFIG_PATH: ${{ matrix.config }}
+          EXPECTED_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          repo="$("${RUNNER_TEMP}/github-admin" resolve --config="${CONFIG_PATH}" --expected-owner="${EXPECTED_OWNER}")"
+          test -n "${repo}"
+          printf 'config=%s\n' "${CONFIG_PATH}" >> "${GITHUB_OUTPUT}"
+          printf 'repo=%s\n' "${repo}" >> "${GITHUB_OUTPUT}"
+      - name: Mint read-only App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.ADMIN_PLAN_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.ADMIN_PLAN_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.resolve.outputs.repo }}
+          permission-administration: read
+          permission-contents: read
+      - name: Plan rulesets
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          CONFIG_PATH: ${{ steps.resolve.outputs.config }}
+          TARGET_REPO: ${{ steps.resolve.outputs.repo }}
+        run: >-
+          "${RUNNER_TEMP}/github-admin" plan
+          --config="${CONFIG_PATH}"
+          --expected-repo="${TARGET_REPO}"
+          --show-json=true
+          --fail-on-drift=true
