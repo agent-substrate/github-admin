@@ -330,13 +330,17 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 	}
 	findings = append(findings, fWorkflows...)
 
+	releasePRGateValid := true
 	for _, br := range managedBranches {
 		if br == defaultBranch {
 			continue
 		}
-		fBranch, err := checkReleaseBranchOwnersAndWorkflows(ctx, api, org, repoName, br, managedBranches)
+		fBranch, brPRGateOK, err := checkReleaseBranchOwnersAndWorkflows(ctx, api, org, repoName, br, managedBranches)
 		if err != nil {
 			return findings, err
+		}
+		if !brPRGateOK {
+			releasePRGateValid = false
 		}
 		findings = append(findings, fBranch...)
 	}
@@ -347,6 +351,9 @@ func auditEnrolledRepo(ctx context.Context, api API, org *config.OrgConfig, repo
 	}
 	if prGateFinding != nil {
 		findings = append(findings, *prGateFinding)
+	}
+	if !releasePRGateValid {
+		includePRGate = false
 	}
 
 	fPolicies, err := checkAndFixActionsPolicies(ctx, api, org.Owner, repoName, nudgeValid, includePRGate, apply)

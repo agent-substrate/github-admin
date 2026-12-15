@@ -1067,12 +1067,47 @@ func TestRulesetGlobExcludeAndPullRequestInvariant(t *testing.T) {
 		t.Fatalf("expected custom merge_queue and allowed_merge_methods reason, got %q", pmReason)
 	}
 
-	// Target mismatch (e.g. branch ruleset named protect-tags) must refuse automatic overwrite.
+	// Target mismatch (e.g. branch ruleset named protect-tags) and stricter empty bypass_actors must refuse overwrite.
 	pt := rulesets.BaselineProtectTags(true)
 	ptWrongTarget := pt
 	ptWrongTarget.Target = "branch"
 	if got := extraRulesetConfigReason(ptWrongTarget, pt); !strings.Contains(got, `target="branch"`) {
 		t.Fatalf("expected target mismatch reason, got %q", got)
+	}
+	ptNoBypass := pt
+	ptNoBypass.BypassActors = nil
+	if got := extraRulesetConfigReason(ptNoBypass, pt); !strings.Contains(got, "fewer bypass_actors") {
+		t.Fatalf("expected fewer bypass_actors reason, got %q", got)
+	}
+
+	// Multiple active merge_queue rulesets on one branch: a valid SQUASH ruleset must not mask a non-SQUASH one.
+	bothMQFindings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmClean, pmMergeMQ, ro}, "main", "main", 6176653, true)
+	if len(bothMQFindings) != 1 || bothMQFindings[0].Status != StatusDrift || !strings.Contains(bothMQFindings[0].Message, `merge_queue merge_method on "main" must be "SQUASH"`) {
+		t.Fatalf("expected mixed SQUASH/MERGE merge_queue rulesets to report drift, got %+v", bothMQFindings)
+	}
+
+	// on.push.branches edge cases: branches-ignore, tags-only, single-branch wrong filter, and sequence on:.
+	orgPush := testOrgConfig()
+	baseNudgeBody := fmt.Sprintf(`permissions: {}
+jobs:
+  nudge:
+    if: github.actor != '%s' && github.actor != '%s'
+    uses: agent-substrate/github-automation/.github/workflows/nudge.yaml@v1
+    secrets:
+      AUTOMATION_NUDGE_CLIENT_ID: ${{ secrets.AUTOMATION_NUDGE_CLIENT_ID }}
+      AUTOMATION_NUDGE_PRIVATE_KEY: ${{ secrets.AUTOMATION_NUDGE_PRIVATE_KEY }}
+`, orgPush.OwnersBotLogin, orgPush.MergeBotLogin)
+	if errs := validateAutomationNudgeWorkflow([]byte("name: automation-nudge\non:\n  pull_request_target:\n  merge_group:\n  workflow_run:\n  issue_comment:\n  push:\n    branches-ignore: ['release-*']\n"+baseNudgeBody), orgPush, []string{"main", "release-1.1"}); len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "branches-ignore") {
+		t.Fatalf("expected branches-ignore excluding release-1.1 to fail, got %v", errs)
+	}
+	if errs := validateAutomationNudgeWorkflow([]byte("name: automation-nudge\non:\n  pull_request_target:\n  merge_group:\n  workflow_run:\n  issue_comment:\n  push:\n    tags: ['v*']\n"+baseNudgeBody), orgPush, []string{"main"}); len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "tags/tags-ignore") {
+		t.Fatalf("expected push.tags without branches to fail, got %v", errs)
+	}
+	if errs := validateAutomationNudgeWorkflow([]byte("name: automation-nudge\non:\n  pull_request_target:\n  merge_group:\n  workflow_run:\n  issue_comment:\n  push:\n    branches: [master]\n"+baseNudgeBody), orgPush, []string{"main"}); len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), `does not cover managed branch "main"`) {
+		t.Fatalf("expected single-branch wrong push.branches to fail, got %v", errs)
+	}
+	if errs := validateAutomationNudgeWorkflow([]byte("name: automation-nudge\non: [pull_request_target, merge_group, workflow_run, issue_comment, push]\n"+baseNudgeBody), orgPush, []string{"main", "release-1.1"}); len(errs) != 0 {
+		t.Fatalf("expected sequence on: [..., push] to cover all managed branches, got %v", errs)
 	}
 
 	// Unexpected org enforce-DCO bypass actors must be flagged.
@@ -1120,8 +1155,9 @@ func TestAuditValidNudgeInvalidPRGateAndMultiBranchCustomRepo(t *testing.T) {
 	// - rulesets covering only main
 	// - classic protection on release-1.1
 	// - automation-nudge.yaml on main only matching push.branches: [main] (missing release-1.1)
+	// - valid pr-gate.yaml on main, but an invalid pr-gate.yaml on release-1.1 (must block adding pr-gate.yaml to policy!)
 	// - release-1.1 missing OWNERS and owners-review-trigger.yaml
-	core := m.addHealthyRepo(org, 202, "core", false)
+	core := m.addHealthyRepo(org, 202, "core", true)
 	core.branches = []string{"main", "release-0.1", "release-1.1", "feature/foo"}
 	core.hasClassic = map[string]bool{"release-1.1": true}
 	relSHA := strings.Repeat("d", 40)
@@ -1129,11 +1165,13 @@ func TestAuditValidNudgeInvalidPRGateAndMultiBranchCustomRepo(t *testing.T) {
 	core.branchTrees = map[string][]rulesets.TreeEntry{
 		relSHA: {
 			{Path: nudgeWorkflowPath, Mode: "100644", Type: "blob"},
+			{Path: prGateWorkflowPath, Mode: "100644", Type: "blob"},
 		},
 	}
 	core.branchFiles = map[string]map[string]rulesets.ContentFile{
 		relSHA: {
-			nudgeWorkflowPath: makeFile(nudgeWorkflowPath, validNudgeYAML(org.OwnersBotLogin, org.MergeBotLogin)),
+			nudgeWorkflowPath:  makeFile(nudgeWorkflowPath, validNudgeYAML(org.OwnersBotLogin, org.MergeBotLogin)),
+			prGateWorkflowPath: makeFile(prGateWorkflowPath, "name: pr-gate\non: pull_request_target\njobs:\n  evil:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo pwn\n"),
 		},
 	}
 	m.secretRepo[NudgeClientIDSecret] = []rulesets.Repository{repoA.repo, core.repo}
@@ -1161,6 +1199,7 @@ func TestAuditValidNudgeInvalidPRGateAndMultiBranchCustomRepo(t *testing.T) {
 		`owners:release-1.1: root OWNERS file is missing`,
 		`workflows:release-1.1:`,
 		`missing .github/workflows/owners-review-trigger.yaml`,
+		`pr-gate.yaml failed validation`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected %q on core, got:\n%s", want, got)
@@ -1211,6 +1250,9 @@ func TestOnboardCreateAndExisting(t *testing.T) {
 	}
 	if !dryRes.HasDrift() || len(m.createdFromTpl) != 0 {
 		t.Fatalf("expected planned drift with zero mutations, got findings=%+v created=%v", dryRes.Findings, m.createdFromTpl)
+	}
+	if !slices.ContainsFunc(dryRes.Findings, func(f Finding) bool { return f.Check == "ruleset:protect-tags" }) {
+		t.Fatalf("expected dry-run create-from-template to plan ruleset:protect-tags, got %+v", dryRes.Findings)
 	}
 
 	applyRes, err := Onboard(context.Background(), m, OnboardOptions{

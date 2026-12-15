@@ -23,7 +23,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: sync-rulesets
+  group: sync-rulesets-schedule
   cancel-in-progress: false
 
 jobs:

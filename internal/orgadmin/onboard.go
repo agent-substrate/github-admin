@@ -107,6 +107,7 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 				res.Findings = append(res.Findings,
 					Finding{Scope: scope, Check: "ruleset:protect-main", Status: StatusDrift, AutoFixable: true, Message: "would create baseline protect-main"},
 					Finding{Scope: scope, Check: "ruleset:require-owners", Status: StatusDrift, AutoFixable: true, Message: fmt.Sprintf("would create baseline require-owners (integration_id=%d)", org.OwnersAppID)},
+					Finding{Scope: scope, Check: "ruleset:protect-tags", Status: StatusDrift, AutoFixable: true, Message: "would create baseline protect-tags"},
 				)
 			}
 			return res, nil
@@ -209,13 +210,17 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 	}
 	res.Findings = append(res.Findings, fWorkflows...)
 
+	releasePRGateValid := true
 	for _, br := range managedBranches {
 		if br == defaultBranch {
 			continue
 		}
-		fBranch, err := checkReleaseBranchOwnersAndWorkflows(ctx, api, org, repo.Name, br, managedBranches)
+		fBranch, brPRGateOK, err := checkReleaseBranchOwnersAndWorkflows(ctx, api, org, repo.Name, br, managedBranches)
 		if err != nil {
 			return res, err
+		}
+		if !brPRGateOK {
+			releasePRGateValid = false
 		}
 		res.Findings = append(res.Findings, fBranch...)
 	}
@@ -250,6 +255,9 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 			res.Findings = append(res.Findings, *wfFinding)
 		}
 		includePRGate = detected
+	}
+	if !releasePRGateValid {
+		includePRGate = false
 	}
 
 	fPolicies, err := checkAndFixActionsPolicies(ctx, api, org.Owner, repo.Name, nudgeValid, includePRGate, apply)

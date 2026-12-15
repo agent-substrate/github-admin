@@ -623,6 +623,9 @@ func extraRulesetConfigReason(current, desired rulesets.Ruleset) string {
 			extraActors = append(extraActors, fmt.Sprintf("%s:%d(%s)", a.ActorType, a.ActorID, a.BypassMode))
 		}
 	}
+	if len(current.BypassActors) == 0 && len(desired.BypassActors) > 0 {
+		customParams = append(customParams, "fewer bypass_actors (stricter than baseline)")
+	}
 	var extraRefs []string
 	for _, inc := range current.Conditions.RefName.Include {
 		if !slices.Contains(desired.Conditions.RefName.Include, inc) {
@@ -816,13 +819,13 @@ func unexpectedBypassActors(actors []rulesets.BypassActor, adminBypass bool) []s
 
 func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset, branch, defaultBranch string, ownersAppID int64, adminBypass bool) []Finding {
 	var (
-		hasPinnedOwners bool
-		hasDeletion     bool
-		hasNonFF        bool
-		hasPullRequest  bool
-		hasMergeQueue   bool
-		mergeQueueOK    bool
-		bypassIssues    []string
+		hasPinnedOwners  bool
+		hasDeletion      bool
+		hasNonFF         bool
+		hasPullRequest   bool
+		hasMergeQueue    bool
+		hasBadMergeQueue bool
+		bypassIssues     []string
 	)
 	for _, rs := range existing {
 		if !rulesetCoversBranch(rs, branch, defaultBranch) {
@@ -844,11 +847,9 @@ func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset,
 				hasMergeQueue = true
 				carriesInvariant = true
 				var mq config.MergeQueueParameters
-				if err := json.Unmarshal(r.Parameters, &mq); err == nil {
+				if err := json.Unmarshal(r.Parameters, &mq); err != nil || mq.MergeMethod != "SQUASH" {
 					// owners-check merge_group verification always requires single-parent SQUASH merge queues.
-					if mq.MergeMethod == "SQUASH" {
-						mergeQueueOK = true
-					}
+					hasBadMergeQueue = true
 				}
 			case "required_status_checks":
 				var params rulesets.RequiredStatusChecksParameters
@@ -885,7 +886,7 @@ func checkCustomRepoRulesetInvariants(scope string, existing []rulesets.Ruleset,
 	}
 	if !hasMergeQueue {
 		issues = append(issues, fmt.Sprintf("missing merge_queue on %q", branch))
-	} else if !mergeQueueOK {
+	} else if hasBadMergeQueue {
 		issues = append(issues, fmt.Sprintf("merge_queue merge_method on %q must be \"SQUASH\"", branch))
 	}
 	if len(bypassIssues) > 0 {
@@ -1100,19 +1101,19 @@ func checkCallerWorkflows(ctx context.Context, api API, org *config.OrgConfig, r
 // checkReleaseBranchOwnersAndWorkflows validates OWNERS, automation-nudge.yaml, and
 // owners-review-trigger.yaml on a non-default managed branch (merge_group and pull_request_review
 // load workflows from the target branch, and owners-check reads OWNERS from the target branch tip).
-func checkReleaseBranchOwnersAndWorkflows(ctx context.Context, api API, org *config.OrgConfig, repo, branch string, managedBranches []string) ([]Finding, error) {
+func checkReleaseBranchOwnersAndWorkflows(ctx context.Context, api API, org *config.OrgConfig, repo, branch string, managedBranches []string) ([]Finding, bool, error) {
 	scope := org.Owner + "/" + repo
 	headSHA, err := api.GetBranchHeadSHA(ctx, org.Owner, repo, branch)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %s branch %q: %w", scope, branch, err)
+		return nil, false, fmt.Errorf("resolve %s branch %q: %w", scope, branch, err)
 	}
 	snap, err := loadRepoTreeSnapshot(ctx, api, org.Owner, repo, headSHA)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	fOwners, err := checkOwnersTree(ctx, api, org.Owner, repo, snap)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	fOwners.Check = "owners:" + branch
 
@@ -1142,7 +1143,7 @@ func checkReleaseBranchOwnersAndWorkflows(ctx context.Context, api API, org *con
 		}
 		cf, err := api.GetContent(ctx, org.Owner, repo, snap.headSHA, c.path)
 		if err != nil {
-			return nil, fmt.Errorf("read %s (%s) from %s: %w", c.path, branch, scope, err)
+			return nil, false, fmt.Errorf("read %s (%s) from %s: %w", c.path, branch, scope, err)
 		}
 		data, err := cf.DecodeBytes()
 		if err != nil {
@@ -1152,6 +1153,15 @@ func checkReleaseBranchOwnersAndWorkflows(ctx context.Context, api API, org *con
 		for _, msg := range c.validate(data) {
 			wfIssues = append(wfIssues, fmt.Sprintf("%s: %s", c.path, msg))
 		}
+	}
+	// If pr-gate.yaml exists on this release branch, validate it too because the pull_request_target
+	// Actions policy allows that workflow path across all branches.
+	prGateOK := true
+	if _, prGateFinding, err := detectAndValidatePRGateWorkflow(ctx, api, org, repo, snap); err != nil {
+		return nil, false, err
+	} else if prGateFinding != nil {
+		prGateOK = false
+		wfIssues = append(wfIssues, prGateFinding.Message)
 	}
 	fWF := Finding{
 		Scope:   scope,
@@ -1163,7 +1173,7 @@ func checkReleaseBranchOwnersAndWorkflows(ctx context.Context, api API, org *con
 		fWF.Status = StatusDrift
 		fWF.Message = strings.Join(wfIssues, "; ")
 	}
-	return []Finding{fOwners, fWF}, nil
+	return []Finding{fOwners, fWF}, prGateOK, nil
 }
 
 func checkWorkflowActive(ctx context.Context, api API, owner, repo, workflowFile string, apply bool) (Finding, error) {
@@ -1221,7 +1231,8 @@ func checkWorkflowActive(ctx context.Context, api API, owner, repo, workflowFile
 func unexpectedOrgDCOBypassActors(actors []rulesets.BypassActor) []string {
 	var bad []string
 	for _, a := range actors {
-		// Allow only GitHub Dependabot (29110) and GitHub Merge Queue (262318) in exempt mode on enforce-DCO.
+		// Allow only Dependabot (29110) and the GitHub-managed merge-queue integration (262318,
+		// configured on live org enforce-DCO rulesets) in exempt mode.
 		if a.ActorType == "Integration" && a.BypassMode == "exempt" && (a.ActorID == 29110 || a.ActorID == 262318) {
 			continue
 		}

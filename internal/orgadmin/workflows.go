@@ -194,9 +194,24 @@ func hasExplicitNudgeSecrets(n yaml.Node) error {
 	return nil
 }
 
-func extractPushBranches(onNode yaml.Node) ([]string, bool) {
+type pushBranchFilter struct {
+	matchesAll     bool
+	branches       []string
+	branchesIgnore []string
+	tagsOnly       bool
+}
+
+func extractPushBranchFilter(onNode yaml.Node) pushBranchFilter {
+	if onNode.Kind == yaml.SequenceNode {
+		for _, item := range onNode.Content {
+			if item.Kind == yaml.ScalarNode && item.Value == "push" {
+				return pushBranchFilter{matchesAll: true}
+			}
+		}
+		return pushBranchFilter{}
+	}
 	if onNode.Kind != yaml.MappingNode {
-		return nil, false
+		return pushBranchFilter{}
 	}
 	for i := 0; i+1 < len(onNode.Content); i += 2 {
 		if onNode.Content[i].Value != "push" {
@@ -204,29 +219,63 @@ func extractPushBranches(onNode yaml.Node) ([]string, bool) {
 		}
 		pushVal := onNode.Content[i+1]
 		if pushVal.Kind != yaml.MappingNode {
-			// bare "push:" with no branches filter triggers on all branches
-			return nil, true
+			// bare "push:" with no filters triggers on all branches
+			return pushBranchFilter{matchesAll: true}
 		}
-		for j := 0; j+1 < len(pushVal.Content); j += 2 {
-			if pushVal.Content[j].Value != "branches" {
-				continue
-			}
-			brVal := pushVal.Content[j+1]
-			if brVal.Kind != yaml.SequenceNode {
+		var (
+			hasBranches       bool
+			hasBranchesIgnore bool
+			hasTags           bool
+			branches          []string
+			branchesIgnore    []string
+		)
+		readSeq := func(n *yaml.Node) ([]string, bool) {
+			if n.Kind != yaml.SequenceNode {
 				return nil, false
 			}
-			var patterns []string
-			for _, item := range brVal.Content {
+			var out []string
+			for _, item := range n.Content {
 				if item.Kind == yaml.ScalarNode && strings.TrimSpace(item.Value) != "" {
-					patterns = append(patterns, strings.TrimSpace(item.Value))
+					out = append(out, strings.TrimSpace(item.Value))
 				}
 			}
-			return patterns, false
+			return out, true
 		}
-		// push mapping without branches filter triggers on all branches
-		return nil, true
+		for j := 0; j+1 < len(pushVal.Content); j += 2 {
+			k := pushVal.Content[j].Value
+			v := pushVal.Content[j+1]
+			switch k {
+			case "branches":
+				hasBranches = true
+				p, ok := readSeq(v)
+				if !ok {
+					return pushBranchFilter{}
+				}
+				branches = p
+			case "branches-ignore":
+				hasBranchesIgnore = true
+				p, ok := readSeq(v)
+				if !ok {
+					return pushBranchFilter{}
+				}
+				branchesIgnore = p
+			case "tags", "tags-ignore":
+				hasTags = true
+			}
+		}
+		switch {
+		case hasBranches:
+			return pushBranchFilter{branches: branches}
+		case hasBranchesIgnore:
+			return pushBranchFilter{branchesIgnore: branchesIgnore}
+		case hasTags:
+			// GitHub Actions disables branch pushes when tags/tags-ignore is set without branches.
+			return pushBranchFilter{tagsOnly: true}
+		default:
+			return pushBranchFilter{matchesAll: true}
+		}
 	}
-	return nil, false
+	return pushBranchFilter{}
 }
 
 func validateAutomationNudgeWorkflow(data []byte, org *config.OrgConfig, managedBranches []string) []string {
@@ -243,12 +292,22 @@ func validateAutomationNudgeWorkflow(data []byte, org *config.OrgConfig, managed
 			errs = append(errs, "missing on."+req+" trigger")
 		}
 	}
-	if events["push"] && len(managedBranches) > 1 {
-		pushPatterns, matchesAll := extractPushBranches(doc.On)
-		if !matchesAll {
+	if events["push"] && len(managedBranches) > 0 {
+		pf := extractPushBranchFilter(doc.On)
+		switch {
+		case pf.matchesAll:
+		case pf.tagsOnly:
+			errs = append(errs, "on.push sets tags/tags-ignore without branches, disabling branch push triggers")
+		case len(pf.branchesIgnore) > 0:
 			for _, br := range managedBranches {
-				if !matchBranchPatterns(br, pushPatterns) {
-					errs = append(errs, fmt.Sprintf("on.push.branches %v does not cover managed branch %q", pushPatterns, br))
+				if matchBranchPatterns(br, pf.branchesIgnore) {
+					errs = append(errs, fmt.Sprintf("on.push.branches-ignore %v excludes managed branch %q", pf.branchesIgnore, br))
+				}
+			}
+		default:
+			for _, br := range managedBranches {
+				if !matchBranchPatterns(br, pf.branches) {
+					errs = append(errs, fmt.Sprintf("on.push.branches %v does not cover managed branch %q", pf.branches, br))
 				}
 			}
 		}
