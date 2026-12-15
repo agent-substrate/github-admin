@@ -128,18 +128,21 @@ jobs:
 }
 
 type mockRepoState struct {
-	repo       rulesets.Repository
-	pvr        bool
-	headSHA    string
-	branches   []string
-	tree       []rulesets.TreeEntry
-	nonRecTree map[string][]rulesets.TreeEntry
-	truncated  bool
-	files      map[string]rulesets.ContentFile
-	policies   []rulesets.ActionsPolicy
-	rulesets   []rulesets.Ruleset
-	workflows  map[string]rulesets.Workflow
-	hasClassic map[string]bool
+	repo          rulesets.Repository
+	pvr           bool
+	headSHA       string
+	branchHeadSHA map[string]string
+	branches      []string
+	tree          []rulesets.TreeEntry
+	branchTrees   map[string][]rulesets.TreeEntry
+	nonRecTree    map[string][]rulesets.TreeEntry
+	truncated     bool
+	files         map[string]rulesets.ContentFile
+	branchFiles   map[string]map[string]rulesets.ContentFile
+	policies      []rulesets.ActionsPolicy
+	rulesets      []rulesets.Ruleset
+	workflows     map[string]rulesets.Workflow
+	hasClassic    map[string]bool
 }
 
 type mockAPI struct {
@@ -179,6 +182,10 @@ func newMockAPI(org *config.OrgConfig) *mockAPI {
 			Name:        "enforce-DCO",
 			Target:      "branch",
 			Enforcement: "active",
+			BypassActors: []rulesets.BypassActor{
+				{ActorID: 29110, ActorType: "Integration", BypassMode: "exempt"},
+				{ActorID: 262318, ActorType: "Integration", BypassMode: "exempt"},
+			},
 			Conditions: rulesets.OrgRulesetConditions{
 				RefName: rulesets.RefNameCondition{Include: []string{"~ALL"}, Exclude: []string{}},
 				RepositoryProperty: &rulesets.RepositoryPropertyCondition{
@@ -205,6 +212,7 @@ func newMockAPI(org *config.OrgConfig) *mockAPI {
 		workflows: map[string]rulesets.Workflow{
 			"sweep.yaml":     {ID: 1, Name: "sweep", Path: ".github/workflows/sweep.yaml", State: "active"},
 			"reconcile.yaml": {ID: 2, Name: "reconcile", Path: ".github/workflows/reconcile.yaml", State: "active"},
+			"verify.yaml":    {ID: 3, Name: "verify", Path: ".github/workflows/verify.yaml", State: "active"},
 		},
 	}
 	return m
@@ -238,6 +246,8 @@ func (m *mockAPI) addHealthyRepo(org *config.OrgConfig, id int64, name string, i
 	pm.ID = id*10 + 1
 	ro, _ := rulesets.BaselineRequireOwners(org.AdminBypass, org.OwnersAppID)
 	ro.ID = id*10 + 2
+	pt := rulesets.BaselineProtectTags(org.AdminBypass)
+	pt.ID = id*10 + 8
 	pol, _ := BaselineActionsPolicy(includePRGate)
 	pol.ID = id*10 + 3
 	pol.SourceType = "Repository"
@@ -249,8 +259,15 @@ func (m *mockAPI) addHealthyRepo(org *config.OrgConfig, id int64, name string, i
 		reviewTriggerWorkflowPath: makeFile(reviewTriggerWorkflowPath, validReviewTriggerYAML()),
 		retestWorkflowPath:        makeFile(retestWorkflowPath, validRetestYAML(org.OwnersBotLogin, org.MergeBotLogin)),
 	}
+	workflows := map[string]rulesets.Workflow{
+		"automation-nudge.yaml":       {ID: id*10 + 4, Name: "automation-nudge", State: "active"},
+		"automation-sweep-nudge.yaml": {ID: id*10 + 5, Name: "automation-sweep-nudge", State: "active"},
+		"owners-review-trigger.yaml":  {ID: id*10 + 6, Name: "owners-review-trigger", State: "active"},
+		"retest.yaml":                 {ID: id*10 + 7, Name: "retest", State: "active"},
+	}
 	if includePRGate {
 		files[prGateWorkflowPath] = makeFile(prGateWorkflowPath, validPRGateYAML(org.OwnersBotLogin, org.MergeBotLogin))
+		workflows["pr-gate.yaml"] = rulesets.Workflow{ID: id*10 + 9, Name: "pr-gate", State: "active"}
 	}
 
 	st := &mockRepoState{
@@ -264,18 +281,13 @@ func (m *mockAPI) addHealthyRepo(org *config.OrgConfig, id int64, name string, i
 			AllowRebaseMerge:    boolPtr(false),
 			DeleteBranchOnMerge: boolPtr(true),
 		},
-		pvr:      true,
-		headSHA:  strings.Repeat("b", 40),
-		tree:     defaultTree(includePRGate),
-		files:    files,
-		policies: []rulesets.ActionsPolicy{pol},
-		rulesets: []rulesets.Ruleset{pm, ro},
-		workflows: map[string]rulesets.Workflow{
-			"automation-nudge.yaml":       {ID: id*10 + 4, Name: "automation-nudge", State: "active"},
-			"automation-sweep-nudge.yaml": {ID: id*10 + 5, Name: "automation-sweep-nudge", State: "active"},
-			"owners-review-trigger.yaml":  {ID: id*10 + 6, Name: "owners-review-trigger", State: "active"},
-			"retest.yaml":                 {ID: id*10 + 7, Name: "retest", State: "active"},
-		},
+		pvr:       true,
+		headSHA:   strings.Repeat("b", 40),
+		tree:      defaultTree(includePRGate),
+		files:     files,
+		policies:  []rulesets.ActionsPolicy{pol},
+		rulesets:  []rulesets.Ruleset{pm, ro, pt},
+		workflows: workflows,
 	}
 	m.repos[name] = st
 	return st
@@ -374,9 +386,15 @@ func (m *mockAPI) ListPublicOrgRepos(_ context.Context, _ string) ([]rulesets.Re
 	return out, nil
 }
 
-func (m *mockAPI) GetBranchHeadSHA(_ context.Context, _, repo, _ string) (string, error) {
+func (m *mockAPI) GetBranchHeadSHA(_ context.Context, _, repo, branch string) (string, error) {
 	st, ok := m.repos[repo]
-	if !ok || st.headSHA == "" {
+	if !ok {
+		return "", notFoundErr(repo)
+	}
+	if sha, exists := st.branchHeadSHA[branch]; exists && sha != "" {
+		return sha, nil
+	}
+	if st.headSHA == "" {
 		return "", notFoundErr(repo)
 	}
 	return st.headSHA, nil
@@ -396,10 +414,13 @@ func (m *mockAPI) ListBranches(_ context.Context, _, repo string) ([]string, err
 	return nil, nil
 }
 
-func (m *mockAPI) ListTree(_ context.Context, _, repo, _ string) ([]rulesets.TreeEntry, bool, error) {
+func (m *mockAPI) ListTree(_ context.Context, _, repo, ref string) ([]rulesets.TreeEntry, bool, error) {
 	st, ok := m.repos[repo]
 	if !ok {
 		return nil, false, notFoundErr(repo)
+	}
+	if entries, exists := st.branchTrees[ref]; exists {
+		return entries, st.truncated, nil
 	}
 	return st.tree, st.truncated, nil
 }
@@ -415,10 +436,18 @@ func (m *mockAPI) ListTreeNonRecursive(_ context.Context, _, repo, treeSHA strin
 	return nil, false, notFoundErr(repo + ":" + treeSHA)
 }
 
-func (m *mockAPI) GetContent(_ context.Context, _, repo, _, filePath string) (*rulesets.ContentFile, error) {
+func (m *mockAPI) GetContent(_ context.Context, _, repo, ref, filePath string) (*rulesets.ContentFile, error) {
 	st, ok := m.repos[repo]
 	if !ok {
 		return nil, notFoundErr(repo + "/" + filePath)
+	}
+	if bf, exists := st.branchFiles[ref]; exists {
+		cf, ok := bf[filePath]
+		if !ok {
+			return nil, notFoundErr(repo + "@" + ref + "/" + filePath)
+		}
+		cp := cf
+		return &cp, nil
 	}
 	cf, ok := st.files[filePath]
 	if !ok {
@@ -587,15 +616,26 @@ func (m *mockAPI) ListOrgRulesets(_ context.Context, _ string) ([]rulesets.OrgRu
 
 func TestParseReposJSON(t *testing.T) {
 	org := testOrgConfig()
-	cfg, err := ParseReposJSON([]byte(`{"default":{"branches":"main"},"enrolled":{"repo-a":{},"repo-b":{"branches":"main,release-*,!release-0.*","auto_merge":true}}}`), org)
+	cfg, err := ParseReposJSON([]byte(`{"default":{"branches":"main"},"enrolled":{"repo-a":{},"repo-b":{"branches":"main,release-*,!release-0.*","auto_merge":true,"enqueue":false}}}`), org)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !slices.Equal(cfg.EnrolledNames(), []string{"repo-a", "repo-b"}) {
 		t.Fatalf("unexpected enrolled names: %v", cfg.EnrolledNames())
 	}
-	if cfg.Enrolled["repo-a"].Branches != "main" || cfg.Enrolled["repo-a"].MergeMethod != "SQUASH" || cfg.Enrolled["repo-a"].DefaultBranch != "main" {
+	if cfg.Enrolled["repo-a"].Branches != "main" || cfg.Enrolled["repo-a"].MergeMethod != "SQUASH" || cfg.Enrolled["repo-a"].DefaultBranch != "main" || !cfg.Enrolled["repo-a"].Enqueue {
 		t.Fatalf("unexpected repo-a config: %+v", cfg.Enrolled["repo-a"])
+	}
+	if cfg.Enrolled["repo-b"].Enqueue {
+		t.Fatalf("expected repo-b enqueue=false, got %+v", cfg.Enrolled["repo-b"])
+	}
+
+	defFalse, err := ParseReposJSON([]byte(`{"default":{"branches":"main","enqueue":false},"enrolled":{"repo-a":{},"repo-b":{"enqueue":true}}}`), org)
+	if err != nil {
+		t.Fatalf("unexpected error parsing default enqueue=false: %v", err)
+	}
+	if defFalse.Enrolled["repo-a"].Enqueue || !defFalse.Enrolled["repo-b"].Enqueue {
+		t.Fatalf("unexpected enqueue inheritance: a=%v b=%v", defFalse.Enrolled["repo-a"].Enqueue, defFalse.Enrolled["repo-b"].Enqueue)
 	}
 
 	invalid := []struct {
@@ -608,6 +648,8 @@ func TestParseReposJSON(t *testing.T) {
 		{"runner repo case insensitive", `{"default":{"branches":"main"},"enrolled":{"Automation-Runner":{}}}`},
 		{"duplicate repo casing", `{"default":{"branches":"main"},"enrolled":{"Foo":{},"foo":{}}}`},
 		{"null field", `{"default":{"branches":"main"},"enrolled":{"a":{"branches":null}}}`},
+		{"null enqueue", `{"default":{"branches":"main"},"enrolled":{"a":{"enqueue":null}}}`},
+		{"non-bool enqueue", `{"default":{"branches":"main"},"enrolled":{"a":{"enqueue":"false"}}}`},
 		{"trailing token", `{"default":{"branches":"main"},"enrolled":{}}{}`},
 		{"bad merge method", `{"default":{"branches":"main"},"enrolled":{"a":{"merge_method":"FAST"}}}`},
 		{"exclude only branches", `{"default":{"branches":"!release-1.0"},"enrolled":{}}`},
@@ -657,19 +699,23 @@ func TestAuditCleanAndFixDrift(t *testing.T) {
 	m.secretRepo[NudgeClientIDSecret] = []rulesets.Repository{st.repo}
 	m.secretRepo[NudgePrivateKeySecret] = []rulesets.Repository{st.repo}
 
+	// Existing repos with extra merge methods enabled or delete_branch_on_merge=false must remain clean
+	// as long as the configured merge method (SQUASH) is enabled.
+	st.repo.AllowMergeCommit = boolPtr(true)
+	st.repo.AllowRebaseMerge = boolPtr(true)
+	st.repo.DeleteBranchOnMerge = boolPtr(false)
 	res, err := Audit(context.Background(), m, AuditOptions{Org: org, DryRun: true})
 	if err != nil {
 		t.Fatalf("Audit failed: %v", err)
 	}
 	if res.HasDrift() {
-		t.Fatalf("expected clean audit, got findings: %+v", res.Findings)
+		t.Fatalf("expected clean audit (allowing extra merge modes on existing repo), got findings: %+v", res.Findings)
 	}
 
-	// Introduce auto-fixable drift, including an unpinned require-owners that --fix should repair cleanly in one pass.
+	// Introduce auto-fixable drift: missing squash merge, missing protect-main/protect-tags, and unpinned require-owners.
 	m.repos[org.RunnerRepo].workflows["sweep.yaml"] = rulesets.Workflow{ID: 1, Name: "sweep", State: "disabled_inactivity"}
 	m.secretRepo[NudgeClientIDSecret] = nil
-	st.repo.AllowMergeCommit = boolPtr(true)
-	st.repo.DeleteBranchOnMerge = boolPtr(false)
+	st.repo.AllowSquashMerge = boolPtr(false)
 	st.pvr = false
 	st.policies = nil
 	unpinnedParams, _ := json.Marshal(rulesets.RequiredStatusChecksParameters{
@@ -692,8 +738,8 @@ func TestAuditCleanAndFixDrift(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Audit dry-run failed: %v", err)
 	}
-	if !dryRes.HasDrift() || dryRes.AutoFixableDriftCount() < 7 {
-		t.Fatalf("expected >=7 auto-fixable drift items, got %d (%+v)", dryRes.AutoFixableDriftCount(), dryRes.Findings)
+	if !dryRes.HasDrift() || dryRes.AutoFixableDriftCount() < 8 {
+		t.Fatalf("expected >=8 auto-fixable drift items, got %d (%+v)", dryRes.AutoFixableDriftCount(), dryRes.Findings)
 	}
 	if len(m.updatedSettings) != 0 || len(m.enabledPVR) != 0 || len(m.createdPolicies) != 0 || len(m.createdRulesets) != 0 || len(m.updatedRulesets) != 0 || len(m.enabledWFs) != 0 || len(m.setSecretCalls) != 0 {
 		t.Fatal("dry-run must not mutate API state")
@@ -706,6 +752,21 @@ func TestAuditCleanAndFixDrift(t *testing.T) {
 	}
 	if fixRes.HasDrift() {
 		t.Fatalf("expected zero remaining drift after fix (including post-fix check-pin scan), got: %+v", fixRes.Findings)
+	}
+	// Existing repo settings fix must only enable allow_squash_merge without disabling rebase/merge or toggling delete_branch_on_merge.
+	if !*st.repo.AllowSquashMerge || !*st.repo.AllowRebaseMerge || !*st.repo.AllowMergeCommit || *st.repo.DeleteBranchOnMerge {
+		t.Fatalf("unexpected existing-repo settings after fix: squash=%v merge=%v rebase=%v delete=%v",
+			*st.repo.AllowSquashMerge, *st.repo.AllowMergeCommit, *st.repo.AllowRebaseMerge, *st.repo.DeleteBranchOnMerge)
+	}
+
+	// Audit --fix must also recreate a deleted require-owners ruleset on an already-enrolled repo.
+	st.rulesets = slices.DeleteFunc(st.rulesets, func(rs rulesets.Ruleset) bool { return rs.Name == "require-owners" })
+	recreateRes, err := Audit(context.Background(), m, AuditOptions{Org: org, Fix: true, DryRun: false})
+	if err != nil {
+		t.Fatalf("Audit recreate require-owners failed: %v", err)
+	}
+	if recreateRes.HasDrift() || !slices.Contains(m.createdRulesets, "repo-a:require-owners") {
+		t.Fatalf("expected audit --fix to recreate require-owners, findings=%+v created=%v", recreateRes.Findings, m.createdRulesets)
 	}
 
 	recheck, err := Audit(context.Background(), m, AuditOptions{Org: org, DryRun: true})
@@ -919,9 +980,22 @@ func TestRulesetGlobExcludeAndPullRequestInvariant(t *testing.T) {
 	ro, _ := rulesets.BaselineRequireOwners(true, 6176653)
 	pmNoPR, _ := rulesets.BaselineProtectMain(true)
 	pmNoPR.Rules = slices.DeleteFunc(pmNoPR.Rules, func(r rulesets.Rule) bool { return r.Type == "pull_request" })
-	findings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmNoPR, ro}, "main", "main", "SQUASH", 6176653, true)
+	findings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmNoPR, ro}, "main", "main", 6176653, true)
 	if len(findings) != 1 || findings[0].Status != StatusDrift || !strings.Contains(findings[0].Message, "missing pull_request rule") {
 		t.Fatalf("expected missing pull_request rule drift, got %+v", findings)
+	}
+
+	// Custom repo merge_queue with MERGE instead of SQUASH must report drift.
+	pmMergeMQ, _ := rulesets.BaselineProtectMain(true)
+	badMQParams, _ := json.Marshal(config.MergeQueueParameters{MergeMethod: "MERGE"})
+	for i := range pmMergeMQ.Rules {
+		if pmMergeMQ.Rules[i].Type == "merge_queue" {
+			pmMergeMQ.Rules[i].Parameters = badMQParams
+		}
+	}
+	mqFindings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmMergeMQ, ro}, "main", "main", 6176653, true)
+	if len(mqFindings) != 1 || mqFindings[0].Status != StatusDrift || !strings.Contains(mqFindings[0].Message, `merge_queue merge_method on "main" must be "SQUASH"`) {
+		t.Fatalf("expected SQUASH merge_queue invariant drift, got %+v", mqFindings)
 	}
 
 	// Custom repo invariant ruleset with unexpected bypass actor must report drift,
@@ -937,21 +1011,22 @@ func TestRulesetGlobExcludeAndPullRequestInvariant(t *testing.T) {
 		Conditions:   rulesets.Conditions{RefName: rulesets.RefNameCondition{Include: []string{"~DEFAULT_BRANCH"}}},
 		Rules:        []rulesets.Rule{{Type: "creation"}},
 	}
-	bypassFindings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmClean, roBadBypass, creationOnly}, "main", "main", "SQUASH", 6176653, true)
+	bypassFindings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmClean, roBadBypass, creationOnly}, "main", "main", 6176653, true)
 	if len(bypassFindings) != 1 || bypassFindings[0].Status != StatusDrift || !strings.Contains(bypassFindings[0].Message, "unexpected bypass_actors") {
 		t.Fatalf("expected unexpected bypass_actors drift, got %+v", bypassFindings)
 	}
-	cleanFindings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmClean, ro, creationOnly}, "main", "main", "SQUASH", 6176653, true)
+	cleanFindings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmClean, ro, creationOnly}, "main", "main", 6176653, true)
 	if len(cleanFindings) != 1 || cleanFindings[0].Status != StatusOK {
 		t.Fatalf("expected clean custom rulesets with non-invariant creation ruleset, got %+v", cleanFindings)
 	}
 
-	// Extra required_status_checks context and wider ref_name include must refuse automatic overwrite.
+	// Extra required_status_checks context, stricter params, and wider ref_name include must refuse automatic overwrite.
 	roExtra := ro
 	roExtra.Conditions.RefName.Include = []string{"~DEFAULT_BRANCH", "refs/heads/release-*"}
 	id := int64(6176653)
 	extraParams, _ := json.Marshal(rulesets.RequiredStatusChecksParameters{
-		DoNotEnforceOnCreate: true,
+		StrictRequiredStatusChecksPolicy: true,
+		DoNotEnforceOnCreate:             false,
 		RequiredStatusChecks: []rulesets.StatusCheck{
 			{Context: "owners", IntegrationID: &id},
 			{Context: "run-tests", IntegrationID: &id},
@@ -959,8 +1034,94 @@ func TestRulesetGlobExcludeAndPullRequestInvariant(t *testing.T) {
 	})
 	roExtra.Rules = []rulesets.Rule{{Type: "required_status_checks", Parameters: extraParams}}
 	reason := extraRulesetConfigReason(roExtra, ro)
-	if !strings.Contains(reason, "run-tests") || !strings.Contains(reason, "refs/heads/release-*") {
-		t.Fatalf("expected extra check context and ref pattern reason, got %q", reason)
+	for _, want := range []string{"run-tests", "refs/heads/release-*", "strict_required_status_checks_policy=true", "do_not_enforce_on_create=false"} {
+		if !strings.Contains(reason, want) {
+			t.Fatalf("expected %q in extraRulesetConfigReason, got %q", want, reason)
+		}
+	}
+
+	// Custom merge_queue parameters or extra allowed_merge_methods on protect-main must refuse automatic overwrite.
+	pmCustomMQ, _ := rulesets.BaselineProtectMain(true)
+	customMQ, _ := json.Marshal(config.MergeQueueParameters{
+		CheckResponseTimeoutMinutes: 120,
+		GroupingStrategy:            "ALLGREEN",
+		MaxEntriesToBuild:           10,
+		MaxEntriesToMerge:           5,
+		MergeMethod:                 "SQUASH",
+		MinEntriesToMerge:           1,
+		MinEntriesToMergeWaitMins:   5,
+	})
+	for i := range pmCustomMQ.Rules {
+		if pmCustomMQ.Rules[i].Type == "merge_queue" {
+			pmCustomMQ.Rules[i].Parameters = customMQ
+		}
+		if pmCustomMQ.Rules[i].Type == "pull_request" {
+			var prP rulesets.PullRequestParameters
+			_ = json.Unmarshal(pmCustomMQ.Rules[i].Parameters, &prP)
+			prP.AllowedMergeMethods = []string{"squash", "rebase"}
+			pmCustomMQ.Rules[i].Parameters, _ = json.Marshal(prP)
+		}
+	}
+	pmReason := extraRulesetConfigReason(pmCustomMQ, pmClean)
+	if !strings.Contains(pmReason, "custom merge_queue parameters") || !strings.Contains(pmReason, "allowed_merge_methods+=rebase") {
+		t.Fatalf("expected custom merge_queue and allowed_merge_methods reason, got %q", pmReason)
+	}
+
+	// Target mismatch (e.g. branch ruleset named protect-tags) and stricter empty bypass_actors must refuse overwrite.
+	pt := rulesets.BaselineProtectTags(true)
+	ptWrongTarget := pt
+	ptWrongTarget.Target = "branch"
+	if got := extraRulesetConfigReason(ptWrongTarget, pt); !strings.Contains(got, `target="branch"`) {
+		t.Fatalf("expected target mismatch reason, got %q", got)
+	}
+	ptNoBypass := pt
+	ptNoBypass.BypassActors = nil
+	if got := extraRulesetConfigReason(ptNoBypass, pt); !strings.Contains(got, "fewer bypass_actors") {
+		t.Fatalf("expected fewer bypass_actors reason, got %q", got)
+	}
+
+	// Multiple active merge_queue rulesets on one branch: a valid SQUASH ruleset must not mask a non-SQUASH one.
+	bothMQFindings := checkCustomRepoRulesetInvariants("org/core", []rulesets.Ruleset{pmClean, pmMergeMQ, ro}, "main", "main", 6176653, true)
+	if len(bothMQFindings) != 1 || bothMQFindings[0].Status != StatusDrift || !strings.Contains(bothMQFindings[0].Message, `merge_queue merge_method on "main" must be "SQUASH"`) {
+		t.Fatalf("expected mixed SQUASH/MERGE merge_queue rulesets to report drift, got %+v", bothMQFindings)
+	}
+
+	// on.push.branches edge cases: branches-ignore, tags-only, single-branch wrong filter, and sequence on:.
+	orgPush := testOrgConfig()
+	baseNudgeBody := fmt.Sprintf(`permissions: {}
+jobs:
+  nudge:
+    if: github.actor != '%s' && github.actor != '%s'
+    uses: agent-substrate/github-automation/.github/workflows/nudge.yaml@v1
+    secrets:
+      AUTOMATION_NUDGE_CLIENT_ID: ${{ secrets.AUTOMATION_NUDGE_CLIENT_ID }}
+      AUTOMATION_NUDGE_PRIVATE_KEY: ${{ secrets.AUTOMATION_NUDGE_PRIVATE_KEY }}
+`, orgPush.OwnersBotLogin, orgPush.MergeBotLogin)
+	if errs := validateAutomationNudgeWorkflow([]byte("name: automation-nudge\non:\n  pull_request_target:\n  merge_group:\n  workflow_run:\n  issue_comment:\n  push:\n    branches-ignore: ['release-*']\n"+baseNudgeBody), orgPush, []string{"main", "release-1.1"}); len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "branches-ignore") {
+		t.Fatalf("expected branches-ignore excluding release-1.1 to fail, got %v", errs)
+	}
+	if errs := validateAutomationNudgeWorkflow([]byte("name: automation-nudge\non:\n  pull_request_target:\n  merge_group:\n  workflow_run:\n  issue_comment:\n  push:\n    tags: ['v*']\n"+baseNudgeBody), orgPush, []string{"main"}); len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "tags/tags-ignore") {
+		t.Fatalf("expected push.tags without branches to fail, got %v", errs)
+	}
+	if errs := validateAutomationNudgeWorkflow([]byte("name: automation-nudge\non:\n  pull_request_target:\n  merge_group:\n  workflow_run:\n  issue_comment:\n  push:\n    branches: [master]\n"+baseNudgeBody), orgPush, []string{"main"}); len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), `does not cover managed branch "main"`) {
+		t.Fatalf("expected single-branch wrong push.branches to fail, got %v", errs)
+	}
+	if errs := validateAutomationNudgeWorkflow([]byte("name: automation-nudge\non: [pull_request_target, merge_group, workflow_run, issue_comment, push]\n"+baseNudgeBody), orgPush, []string{"main", "release-1.1"}); len(errs) != 0 {
+		t.Fatalf("expected sequence on: [..., push] to cover all managed branches, got %v", errs)
+	}
+
+	// Unexpected org enforce-DCO bypass actors must be flagged.
+	if bad := unexpectedOrgDCOBypassActors([]rulesets.BypassActor{
+		{ActorID: 29110, ActorType: "Integration", BypassMode: "exempt"},
+		{ActorID: 262318, ActorType: "Integration", BypassMode: "exempt"},
+	}); len(bad) != 0 {
+		t.Fatalf("expected standard enforce-DCO bypass actors to pass, got %v", bad)
+	}
+	if bad := unexpectedOrgDCOBypassActors([]rulesets.BypassActor{
+		{ActorID: 29110, ActorType: "Integration", BypassMode: "always"},
+		{ActorID: 5, ActorType: "RepositoryRole", BypassMode: "always"},
+	}); len(bad) != 2 {
+		t.Fatalf("expected unexpected enforce-DCO bypass actors to be flagged, got %v", bad)
 	}
 
 	// Zero-secret workflows must reject secrets: inherit, job-level permissions, and yaml.v3 merge/non-scalar panic inputs.
@@ -990,10 +1151,29 @@ func TestAuditValidNudgeInvalidPRGateAndMultiBranchCustomRepo(t *testing.T) {
 	repoA.policies = nil
 	repoA.files[prGateWorkflowPath] = makeFile(prGateWorkflowPath, "name: pr-gate\non: pull_request_target\njobs:\n  evil:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo pwn\n")
 
-	// core is a custom_rulesets_repos entry managing main and release-1.1, but rulesets only cover main and release-1.1 has classic protection.
-	core := m.addHealthyRepo(org, 202, "core", false)
+	// core is a custom_rulesets_repos entry managing main and release-1.1, with:
+	// - rulesets covering only main
+	// - classic protection on release-1.1
+	// - automation-nudge.yaml on main only matching push.branches: [main] (missing release-1.1)
+	// - valid pr-gate.yaml on main, but an invalid pr-gate.yaml on release-1.1 (must block adding pr-gate.yaml to policy!)
+	// - release-1.1 missing OWNERS and owners-review-trigger.yaml
+	core := m.addHealthyRepo(org, 202, "core", true)
 	core.branches = []string{"main", "release-0.1", "release-1.1", "feature/foo"}
 	core.hasClassic = map[string]bool{"release-1.1": true}
+	relSHA := strings.Repeat("d", 40)
+	core.branchHeadSHA = map[string]string{"release-1.1": relSHA}
+	core.branchTrees = map[string][]rulesets.TreeEntry{
+		relSHA: {
+			{Path: nudgeWorkflowPath, Mode: "100644", Type: "blob"},
+			{Path: prGateWorkflowPath, Mode: "100644", Type: "blob"},
+		},
+	}
+	core.branchFiles = map[string]map[string]rulesets.ContentFile{
+		relSHA: {
+			nudgeWorkflowPath:  makeFile(nudgeWorkflowPath, validNudgeYAML(org.OwnersBotLogin, org.MergeBotLogin)),
+			prGateWorkflowPath: makeFile(prGateWorkflowPath, "name: pr-gate\non: pull_request_target\njobs:\n  evil:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo pwn\n"),
+		},
+	}
 	m.secretRepo[NudgeClientIDSecret] = []rulesets.Repository{repoA.repo, core.repo}
 	m.secretRepo[NudgePrivateKeySecret] = []rulesets.Repository{repoA.repo, core.repo}
 
@@ -1012,11 +1192,18 @@ func TestAuditValidNudgeInvalidPRGateAndMultiBranchCustomRepo(t *testing.T) {
 		}
 	}
 	got := coreDrift.String()
-	if !strings.Contains(got, `classic branch protection is enabled on "release-1.1"`) {
-		t.Fatalf("expected classic protection drift on release-1.1, got:\n%s", got)
-	}
-	if !strings.Contains(got, `no active ruleset on "release-1.1" pins owners check`) {
-		t.Fatalf("expected missing ruleset invariants on release-1.1, got:\n%s", got)
+	for _, want := range []string{
+		`classic branch protection is enabled on "release-1.1"`,
+		`no active ruleset on "release-1.1" pins owners check`,
+		`on.push.branches [main] does not cover managed branch "release-1.1"`,
+		`owners:release-1.1: root OWNERS file is missing`,
+		`workflows:release-1.1:`,
+		`missing .github/workflows/owners-review-trigger.yaml`,
+		`pr-gate.yaml failed validation`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q on core, got:\n%s", want, got)
+		}
 	}
 	if strings.Contains(got, "release-0.1") || strings.Contains(got, "feature/foo") {
 		t.Fatalf("excluded/unmanaged branches should not be audited, got:\n%s", got)
@@ -1064,6 +1251,9 @@ func TestOnboardCreateAndExisting(t *testing.T) {
 	if !dryRes.HasDrift() || len(m.createdFromTpl) != 0 {
 		t.Fatalf("expected planned drift with zero mutations, got findings=%+v created=%v", dryRes.Findings, m.createdFromTpl)
 	}
+	if !slices.ContainsFunc(dryRes.Findings, func(f Finding) bool { return f.Check == "ruleset:protect-tags" }) {
+		t.Fatalf("expected dry-run create-from-template to plan ruleset:protect-tags, got %+v", dryRes.Findings)
+	}
 
 	applyRes, err := Onboard(context.Background(), m, OnboardOptions{
 		Org:                org,
@@ -1080,12 +1270,20 @@ func TestOnboardCreateAndExisting(t *testing.T) {
 	if applyRes.HasDrift() {
 		t.Fatalf("expected zero remaining drift after onboard, got: %+v", applyRes.Findings)
 	}
-	if len(m.createdFromTpl) != 1 || len(m.updatedSettings) != 1 || len(m.enabledPVR) != 1 || len(m.createdPolicies) != 1 || len(m.createdRulesets) != 2 {
+	if len(m.createdFromTpl) != 1 || len(m.updatedSettings) != 1 || len(m.enabledPVR) != 1 || len(m.createdPolicies) != 1 || len(m.createdRulesets) != 3 {
 		t.Fatalf("unexpected mutation counts: tpl=%v settings=%v pvr=%v pol=%v rs=%v",
 			m.createdFromTpl, m.updatedSettings, m.enabledPVR, m.createdPolicies, m.createdRulesets)
 	}
+	// --create-from-template must apply squash-only and delete_branch_on_merge=true defaults.
+	tplRepo := m.repos["new-plugin"].repo
+	if !*tplRepo.AllowSquashMerge || *tplRepo.AllowMergeCommit || *tplRepo.AllowRebaseMerge || !*tplRepo.DeleteBranchOnMerge {
+		t.Fatalf("expected template defaults on new-plugin, got squash=%v merge=%v rebase=%v delete=%v",
+			*tplRepo.AllowSquashMerge, *tplRepo.AllowMergeCommit, *tplRepo.AllowRebaseMerge, *tplRepo.DeleteBranchOnMerge)
+	}
 
 	core := m.addHealthyRepo(org, 202, "core", false)
+	core.repo.AllowRebaseMerge = boolPtr(true)
+	core.repo.DeleteBranchOnMerge = boolPtr(false)
 	core.rulesets = nil
 	coreRes, err := Onboard(context.Background(), m, OnboardOptions{Org: org, Repo: "core", DryRun: false})
 	if err != nil {
@@ -1093,6 +1291,9 @@ func TestOnboardCreateAndExisting(t *testing.T) {
 	}
 	if !coreRes.HasDrift() {
 		t.Fatal("expected custom repo missing required rulesets to report manual drift")
+	}
+	if slices.Contains(m.updatedSettings, "core") {
+		t.Fatalf("onboarding existing repo with allow_squash_merge=true must not rewrite rebase/delete settings")
 	}
 	for _, cr := range m.createdRulesets {
 		if strings.HasPrefix(cr, "core:") {

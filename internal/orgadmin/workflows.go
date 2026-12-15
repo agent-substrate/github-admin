@@ -194,7 +194,91 @@ func hasExplicitNudgeSecrets(n yaml.Node) error {
 	return nil
 }
 
-func validateAutomationNudgeWorkflow(data []byte, org *config.OrgConfig) []string {
+type pushBranchFilter struct {
+	matchesAll     bool
+	branches       []string
+	branchesIgnore []string
+	tagsOnly       bool
+}
+
+func extractPushBranchFilter(onNode yaml.Node) pushBranchFilter {
+	if onNode.Kind == yaml.SequenceNode {
+		for _, item := range onNode.Content {
+			if item.Kind == yaml.ScalarNode && item.Value == "push" {
+				return pushBranchFilter{matchesAll: true}
+			}
+		}
+		return pushBranchFilter{}
+	}
+	if onNode.Kind != yaml.MappingNode {
+		return pushBranchFilter{}
+	}
+	for i := 0; i+1 < len(onNode.Content); i += 2 {
+		if onNode.Content[i].Value != "push" {
+			continue
+		}
+		pushVal := onNode.Content[i+1]
+		if pushVal.Kind != yaml.MappingNode {
+			// bare "push:" with no filters triggers on all branches
+			return pushBranchFilter{matchesAll: true}
+		}
+		var (
+			hasBranches       bool
+			hasBranchesIgnore bool
+			hasTags           bool
+			branches          []string
+			branchesIgnore    []string
+		)
+		readSeq := func(n *yaml.Node) ([]string, bool) {
+			if n.Kind != yaml.SequenceNode {
+				return nil, false
+			}
+			var out []string
+			for _, item := range n.Content {
+				if item.Kind == yaml.ScalarNode && strings.TrimSpace(item.Value) != "" {
+					out = append(out, strings.TrimSpace(item.Value))
+				}
+			}
+			return out, true
+		}
+		for j := 0; j+1 < len(pushVal.Content); j += 2 {
+			k := pushVal.Content[j].Value
+			v := pushVal.Content[j+1]
+			switch k {
+			case "branches":
+				hasBranches = true
+				p, ok := readSeq(v)
+				if !ok {
+					return pushBranchFilter{}
+				}
+				branches = p
+			case "branches-ignore":
+				hasBranchesIgnore = true
+				p, ok := readSeq(v)
+				if !ok {
+					return pushBranchFilter{}
+				}
+				branchesIgnore = p
+			case "tags", "tags-ignore":
+				hasTags = true
+			}
+		}
+		switch {
+		case hasBranches:
+			return pushBranchFilter{branches: branches}
+		case hasBranchesIgnore:
+			return pushBranchFilter{branchesIgnore: branchesIgnore}
+		case hasTags:
+			// GitHub Actions disables branch pushes when tags/tags-ignore is set without branches.
+			return pushBranchFilter{tagsOnly: true}
+		default:
+			return pushBranchFilter{matchesAll: true}
+		}
+	}
+	return pushBranchFilter{}
+}
+
+func validateAutomationNudgeWorkflow(data []byte, org *config.OrgConfig, managedBranches []string) []string {
 	doc, events, err := parseWorkflowStrict(data)
 	if err != nil {
 		return []string{fmt.Sprintf("invalid YAML: %v", err)}
@@ -206,6 +290,26 @@ func validateAutomationNudgeWorkflow(data []byte, org *config.OrgConfig) []strin
 	for _, req := range []string{"pull_request_target", "merge_group", "workflow_run", "issue_comment", "push"} {
 		if !events[req] {
 			errs = append(errs, "missing on."+req+" trigger")
+		}
+	}
+	if events["push"] && len(managedBranches) > 0 {
+		pf := extractPushBranchFilter(doc.On)
+		switch {
+		case pf.matchesAll:
+		case pf.tagsOnly:
+			errs = append(errs, "on.push sets tags/tags-ignore without branches, disabling branch push triggers")
+		case len(pf.branchesIgnore) > 0:
+			for _, br := range managedBranches {
+				if matchBranchPatterns(br, pf.branchesIgnore) {
+					errs = append(errs, fmt.Sprintf("on.push.branches-ignore %v excludes managed branch %q", pf.branchesIgnore, br))
+				}
+			}
+		default:
+			for _, br := range managedBranches {
+				if !matchBranchPatterns(br, pf.branches) {
+					errs = append(errs, fmt.Sprintf("on.push.branches %v does not cover managed branch %q", pf.branches, br))
+				}
+			}
 		}
 	}
 	if !isEmptyPermissions(doc.Permissions) {

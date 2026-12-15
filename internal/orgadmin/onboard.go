@@ -107,6 +107,7 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 				res.Findings = append(res.Findings,
 					Finding{Scope: scope, Check: "ruleset:protect-main", Status: StatusDrift, AutoFixable: true, Message: "would create baseline protect-main"},
 					Finding{Scope: scope, Check: "ruleset:require-owners", Status: StatusDrift, AutoFixable: true, Message: fmt.Sprintf("would create baseline require-owners (integration_id=%d)", org.OwnersAppID)},
+					Finding{Scope: scope, Check: "ruleset:protect-tags", Status: StatusDrift, AutoFixable: true, Message: "would create baseline protect-tags"},
 				)
 			}
 			return res, nil
@@ -170,7 +171,7 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 		return res, fmt.Errorf("load %s/%s repos.json: %w", org.Owner, org.RunnerRepo, err)
 	}
 
-	fSettings, err := checkAndFixRepoSettings(ctx, api, org.Owner, repo, repoCfg.MergeMethod, apply)
+	fSettings, err := checkAndFixRepoSettings(ctx, api, org.Owner, repo, repoCfg.MergeMethod, opts.CreateFromTemplate, apply)
 	if err != nil {
 		return res, err
 	}
@@ -181,6 +182,11 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 		return res, err
 	}
 	res.Findings = append(res.Findings, fPVR)
+
+	managedBranches, err := resolveManagedBranches(ctx, api, org.Owner, repo.Name, defaultBranch, repoCfg.Branches)
+	if err != nil {
+		return res, err
+	}
 
 	headSHA, err := api.GetBranchHeadSHA(ctx, org.Owner, repo.Name, defaultBranch)
 	if err != nil {
@@ -198,11 +204,26 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 	}
 	res.Findings = append(res.Findings, fOwners)
 
-	fWorkflows, nudgeValid, err := checkCallerWorkflows(ctx, api, org, repo.Name, snap)
+	fWorkflows, nudgeValid, err := checkCallerWorkflows(ctx, api, org, repo.Name, snap, managedBranches)
 	if err != nil {
 		return res, err
 	}
 	res.Findings = append(res.Findings, fWorkflows...)
+
+	releasePRGateValid := true
+	for _, br := range managedBranches {
+		if br == defaultBranch {
+			continue
+		}
+		fBranch, brPRGateOK, err := checkReleaseBranchOwnersAndWorkflows(ctx, api, org, repo.Name, br, managedBranches)
+		if err != nil {
+			return res, err
+		}
+		if !brPRGateOK {
+			releasePRGateValid = false
+		}
+		res.Findings = append(res.Findings, fBranch...)
+	}
 
 	var includePRGate bool
 	if opts.IncludePRGate != nil {
@@ -235,6 +256,9 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 		}
 		includePRGate = detected
 	}
+	if !releasePRGateValid {
+		includePRGate = false
+	}
 
 	fPolicies, err := checkAndFixActionsPolicies(ctx, api, org.Owner, repo.Name, nudgeValid, includePRGate, apply)
 	if err != nil {
@@ -242,10 +266,6 @@ func Onboard(ctx context.Context, api API, opts OnboardOptions) (*OnboardResult,
 	}
 	res.Findings = append(res.Findings, fPolicies...)
 
-	managedBranches, err := resolveManagedBranches(ctx, api, org.Owner, repo.Name, defaultBranch, repoCfg.Branches)
-	if err != nil {
-		return res, err
-	}
 	for _, br := range managedBranches {
 		fClassic, err := checkClassicBranchProtection(ctx, api, org.Owner, repo.Name, br)
 		if err != nil {
